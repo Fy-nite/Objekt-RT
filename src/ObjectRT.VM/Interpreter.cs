@@ -211,14 +211,12 @@ public sealed class Interpreter : ExecutorBase
                 CheckSafepoint();
 
                 // ── Debug hook: check breakpoints, stepping, pause ──
-                if (DebugState != null && DebugState.CheckPause(frame.Func.DebugName, pc, _frames.Count, Mod))
+                if (DebugState != null)
                 {
-                    // Resumed after pause — refresh frame reference (may have been reset)
-                    frame = _frames[^1];
-                    code = frame.Func.Code;
-                    codeSize = code.Length;
-                    pc = frame.Pc;
-                    _currentFuncName = frame.Func.DebugName;
+                    bool hasSourceMap = ReferenceEquals(code, frame.Func.Code);
+                    DebugState.CheckPause(frame.Func, pc, _frames.Count, Mod, hasSourceMap);
+                    if (DebugState.AbortRequested)
+                        return Err(VmErrorKind.RuntimeError, "debug session terminated");
                 }
 
                 ushort op = ReadOpcode(code, ref pc);

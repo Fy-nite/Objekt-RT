@@ -108,11 +108,53 @@ public sealed class RuntimeReflectHost : IReflectHost
     public string[] DeclaredFields(string typeName)
         => FindType(typeName)?.GetDeclaredFields().Select(f => f.QualifiedName).ToArray() ?? Array.Empty<string>();
 
+    private static bool IsSyntheticAttribute(string name)
+        => name is "__FieldAttribute" or "__ParameterAttribute";
+
     public string[] Attributes(string typeName)
-        => FindType(typeName)?.GetAttributes().Select(a => a.ToString()).ToArray() ?? Array.Empty<string>();
+        => FindType(typeName)?.GetAttributes()
+            .Where(a => !IsSyntheticAttribute(a.Name))
+            .Select(a => a.ToString()).ToArray() ?? Array.Empty<string>();
 
     public string[] MethodAttributes(string typeName, string methodName)
-        => FindMethod(typeName, methodName)?.GetAttributes().Select(a => a.ToString()).ToArray() ?? Array.Empty<string>();
+        => FindMethod(typeName, methodName)?.GetAttributes()
+            .Where(a => !IsSyntheticAttribute(a.Name))
+            .Select(a => a.ToString()).ToArray() ?? Array.Empty<string>();
+
+    public string[] FieldAttributes(string typeName, string fieldName)
+    {
+        var type = FindType(typeName);
+        if (type == null) return Array.Empty<string>();
+        var result = new List<string>();
+        foreach (var a in type.GetAttributes())
+        {
+            if (a.Name != "__FieldAttribute") continue;
+            if (a.Arguments.Count < 2 || a.Arguments[0] != fieldName) continue;
+            result.Add(FormatSynthetic(a.Arguments[1], a.Arguments.Skip(2)));
+        }
+        return result.ToArray();
+    }
+
+    public string[] ParameterAttributes(string typeName, string methodName, int parameterIndex)
+    {
+        var method = FindMethod(typeName, methodName);
+        if (method == null) return Array.Empty<string>();
+        string indexText = parameterIndex.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var result = new List<string>();
+        foreach (var a in method.GetAttributes())
+        {
+            if (a.Name != "__ParameterAttribute") continue;
+            if (a.Arguments.Count < 3 || a.Arguments[0] != indexText) continue;
+            result.Add(FormatSynthetic(a.Arguments[2], a.Arguments.Skip(3)));
+        }
+        return result.ToArray();
+    }
+
+    private static string FormatSynthetic(string name, IEnumerable<string> args)
+    {
+        var list = args.ToList();
+        return list.Count > 0 ? $"{name}({string.Join(", ", list)})" : name;
+    }
 
     public string MethodReturn(string typeName, string methodName)
         => FindMethod(typeName, methodName)?.ReturnTypeName ?? "";

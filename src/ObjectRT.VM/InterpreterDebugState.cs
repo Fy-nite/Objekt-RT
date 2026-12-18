@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Threading;
 using ObjektRT.Core.Model;
 
@@ -21,12 +20,22 @@ public enum StepMode
 /// </summary>
 public class Breakpoint
 {
+    /// <summary>Adapter-assigned id (DAP breakpoint id), 0 when anonymous.</summary>
+    public int Id { get; set; }
+    /// <summary>Source file path as requested by the client.</summary>
     public string File { get; set; } = "";
+    /// <summary>Requested source line (1-based).</summary>
     public int Line { get; set; }
     public int Column { get; set; }
     public bool Verified { get; set; }
+    /// <summary>Actual executable line the breakpoint resolved to (may differ from <see cref="Line"/> after snapping).</summary>
+    public int ResolvedLine { get; set; }
     public uint? BytecodeOffset { get; set; }
     public string? FunctionName { get; set; }
+    /// <summary>Resolved function (reference identity; debug names are not unique).</summary>
+    public CompiledFunction? Function { get; set; }
+    /// <summary>Human-readable explanation (e.g. why the breakpoint is unverified or where it moved).</summary>
+    public string? Message { get; set; }
 }
 
 /// <summary>
@@ -38,6 +47,7 @@ public class DebugPauseEventArgs : EventArgs
     public string File { get; set; } = "";
     public int Line { get; set; }
     public int Column { get; set; }
+    public uint Pc { get; set; }
     public List<DebugFrame> Frames { get; set; } = new();
 }
 
@@ -64,97 +74,177 @@ public class DebugFrame
 public class InterpreterDebugState
 {
     private readonly object _lock = new();
-    private volatile bool _justResumed;   // skip one check after resume to avoid re-pausing
 
     // ── Breakpoints ────────────────────────────────────────────────
 
     /// <summary>Breakpoints by normalized file path.</summary>
     private readonly Dictionary<string, List<Breakpoint>> _breakpoints = new();
 
+    /// <summary>Resolved breakpoint hits: function → bytecode offset → breakpoint.</summary>
+    private readonly Dictionary<CompiledFunction, Dictionary<uint, Breakpoint>> _resolvedHits = new();
+
+    private volatile bool _hasResolvedHits;
+
     /// <summary>Set breakpoints for a file. Replaces any existing breakpoints for that file.</summary>
     public void SetBreakpoints(string file, List<Breakpoint> bps)
     {
         lock (_lock)
-            _breakpoints[file] = bps;
+            _breakpoints[NormalizePath(file)] = bps;
     }
 
     /// <summary>Clear all breakpoints.</summary>
     public void ClearBreakpoints()
     {
         lock (_lock)
+        {
             _breakpoints.Clear();
+            _resolvedHits.Clear();
+            _hasResolvedHits = false;
+        }
     }
 
     /// <summary>
     /// Checks whether the current PC hits a breakpoint.
     /// Must be called from the interpreter thread.
     /// </summary>
-    public bool IsBreakpointHit(string functionName, uint pc, out string? file, out int line)
+    public bool IsBreakpointHit(CompiledFunction func, uint pc, out string file, out int line)
     {
+        file = "";
+        line = 0;
+        if (!_hasResolvedHits) return false;
         lock (_lock)
         {
-            file = null;
-            line = 0;
-            foreach (var kvp in _breakpoints)
-            {
-                foreach (var bp in kvp.Value)
-                {
-                    if (bp.Verified && bp.FunctionName == functionName && bp.BytecodeOffset == pc)
-                    {
-                        file = kvp.Key;
-                        line = bp.Line;
-                        return true;
-                    }
-                }
-            }
-            return false;
+            if (!_resolvedHits.TryGetValue(func, out var byOffset)) return false;
+            if (!byOffset.TryGetValue(pc, out var bp)) return false;
+            file = bp.File;
+            line = bp.ResolvedLine > 0 ? bp.ResolvedLine : bp.Line;
+            return true;
         }
     }
 
     /// <summary>
     /// Resolves breakpoints against source maps. Called by the DAP server after
-    /// setBreakpoints, and by the interpreter on first hit detection.
+    /// setBreakpoints and after the module has loaded.
     /// </summary>
     public void ResolveBreakpoints(CompiledModule mod)
     {
         lock (_lock)
         {
+            _resolvedHits.Clear();
+
+            bool moduleHasFileInfo = false;
+            foreach (var f in mod.Functions)
+            {
+                if (f.SourceMap == null) continue;
+                foreach (var e in f.SourceMap)
+                {
+                    if (!string.IsNullOrEmpty(e.File)) { moduleHasFileInfo = true; break; }
+                }
+                if (moduleHasFileInfo) break;
+            }
+
             foreach (var kvp in _breakpoints)
             {
+                string requestedFile = kvp.Key;
                 foreach (var bp in kvp.Value)
                 {
-                    bp.Verified = false;
-                    bp.BytecodeOffset = null;
-                    bp.FunctionName = null;
+                    ResetBreakpoint(bp);
 
-                    // Find the function by scanning all functions' source maps
-                    foreach (var func in mod.Functions)
+                    string bpFile = NormalizePath(bp.File);
+                    if (string.IsNullOrEmpty(bpFile)) bpFile = requestedFile;
+                    if (bp.Line <= 0) continue;
+
+                    CompiledFunction? bestFunc = null;
+                    SourceMapEntry? bestEntry = null;
+                    int bestDelta = int.MaxValue;
+                    int bestFuncIndex = int.MaxValue;
+
+                    for (int fi = 0; fi < mod.Functions.Count; fi++)
                     {
+                        var func = mod.Functions[fi];
                         if (func.SourceMap == null) continue;
                         foreach (var entry in func.SourceMap)
                         {
-                            if (entry.Line == bp.Line)
+                            if (entry.Line < bp.Line || entry.Line <= 0) continue;
+                            if (!string.IsNullOrEmpty(entry.File))
                             {
-                                // Check if this source map's line matches the breakpoint file
-                                // (We match by line number since source maps don't store file paths)
-                                bp.BytecodeOffset = entry.Offset;
-                                bp.FunctionName = func.DebugName;
-                                bp.Verified = true;
-                                break;
+                                if (!PathEquals(entry.File, bpFile)) continue;
+                            }
+                            else if (moduleHasFileInfo)
+                            {
+                                // Module carries file paths elsewhere; an entry
+                                // without one belongs to an unknown file.
+                                continue;
+                            }
+
+                            int delta = entry.Line - bp.Line;
+                            if (delta < bestDelta
+                                || (delta == bestDelta && fi < bestFuncIndex))
+                            {
+                                bestDelta = delta;
+                                bestFunc = func;
+                                bestEntry = entry;
+                                bestFuncIndex = fi;
                             }
                         }
-                        if (bp.Verified) break;
+                    }
+
+                    if (bestFunc != null && bestEntry != null)
+                    {
+                        var entry = bestEntry;
+                        bp.Verified = true;
+                        bp.Function = bestFunc;
+                        bp.FunctionName = bestFunc.DebugName;
+                        bp.BytecodeOffset = entry.Offset;
+                        bp.ResolvedLine = entry.Line;
+                        bp.Message = entry.Line != bp.Line
+                            ? $"Breakpoint moved to line {entry.Line}"
+                            : null;
+
+                        if (!_resolvedHits.TryGetValue(bestFunc, out var byOffset))
+                        {
+                            byOffset = new Dictionary<uint, Breakpoint>();
+                            _resolvedHits[bestFunc] = byOffset;
+                        }
+                        byOffset.TryAdd(entry.Offset, bp);
+                    }
+                    else
+                    {
+                        bp.Verified = false;
+                        bp.ResolvedLine = bp.Line;
+                        bp.Message = "No executable statement at or after this line";
                     }
                 }
             }
+
+            _hasResolvedHits = _resolvedHits.Count > 0;
         }
     }
+
+    private static void ResetBreakpoint(Breakpoint bp)
+    {
+        bp.Verified = false;
+        bp.ResolvedLine = bp.Line;
+        bp.BytecodeOffset = null;
+        bp.FunctionName = null;
+        bp.Function = null;
+        bp.Message = null;
+    }
+
+    internal static string NormalizePath(string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return "";
+        string p = path.Replace('\\', '/');
+        return OperatingSystem.IsWindows() ? p.ToLowerInvariant() : p;
+    }
+
+    private static bool PathEquals(string a, string b)
+        => NormalizePath(a) == NormalizePath(b);
 
     // ── Stepping ───────────────────────────────────────────────────
 
     private StepMode _stepMode = StepMode.None;
     private int _stepTargetDepth;
-    private uint _stepTargetRetPc;
 
     public StepMode StepMode
     {
@@ -168,26 +258,21 @@ public class InterpreterDebugState
         set { lock (_lock) _stepTargetDepth = value; }
     }
 
-    public uint StepTargetRetPc
-    {
-        get { lock (_lock) return _stepTargetRetPc; }
-        set { lock (_lock) _stepTargetRetPc = value; }
-    }
-
     /// <summary>
     /// Returns true when stepping should pause at this point.
-    /// Called from the interpreter after each instruction; pauses on source-line
-    /// change rather than per instruction, so a step advances a whole statement.
+    /// Called from the interpreter before each instruction; with a source map
+    /// it pauses on statement-entry offsets (so single-line loops advance one
+    /// statement at a time) and uses the depth target for step over/out.
     /// </summary>
-    public bool ShouldStepPause(int currentDepth, int currentLine)
+    public bool ShouldStepPause(int currentDepth, bool isEntry, bool hasSourceMap)
     {
         lock (_lock)
         {
             return _stepMode switch
             {
-                StepMode.StepIn => currentLine != LastPausedLine,
-                StepMode.StepOver => currentDepth <= _stepTargetDepth && currentLine != LastPausedLine,
-                StepMode.StepOut => currentDepth < _stepTargetDepth,
+                StepMode.StepIn => hasSourceMap ? isEntry : true,
+                StepMode.StepOver => currentDepth <= _stepTargetDepth && (hasSourceMap ? isEntry : true),
+                StepMode.StepOut => currentDepth < _stepTargetDepth && (hasSourceMap ? isEntry : true),
                 _ => false
             };
         }
@@ -214,7 +299,7 @@ public class InterpreterDebugState
         }
     }
 
-    /// <summary>Configure step-in: always pause on next instruction.</summary>
+    /// <summary>Configure step-in: pause at the next statement entry.</summary>
     public void ConfigureStepIn()
     {
         lock (_lock)
@@ -236,12 +321,20 @@ public class InterpreterDebugState
 
     private readonly ManualResetEventSlim _resumeEvent = new(true); // starts signaled (not paused)
     private volatile bool _pauseRequested;
+    private volatile bool _abortRequested;
 
-    /// <summary>Source line of the most recent pause; stepping compares against it.</summary>
+    /// <summary>Source line of the most recent pause.</summary>
     public int LastPausedLine { get; private set; }
+    /// <summary>Source file of the most recent pause.</summary>
+    public string LastPausedFile { get; private set; } = "";
+    /// <summary>Bytecode PC of the most recent pause.</summary>
+    public uint LastPausedPc { get; private set; }
 
     /// <summary>True when the interpreter is currently paused.</summary>
     public bool IsPaused => !_resumeEvent.IsSet;
+
+    /// <summary>True when the adapter requested termination of the guest.</summary>
+    public bool AbortRequested => _abortRequested;
 
     /// <summary>
     /// Called by the DAP server to request the interpreter to pause at the
@@ -249,93 +342,98 @@ public class InterpreterDebugState
     /// </summary>
     public void RequestPause()
     {
-        _pauseRequested = true;
+        if (!IsPaused) _pauseRequested = true;
+    }
+
+    /// <summary>Called by the DAP server to terminate the guest; wakes a paused interpreter.</summary>
+    public void RequestAbort()
+    {
+        _abortRequested = true;
+        _pauseRequested = false;
+        ClearStep();
+        _resumeEvent.Set();
     }
 
     /// <summary>
     /// Called by the interpreter to check if it should pause before executing.
     /// If a pause is requested, blocks until the DAP server signals resume.
     /// </summary>
-    /// <returns>True if execution should stop (pause point reached), false to continue.</returns>
-    public bool CheckPause(string functionName, uint pc, int frameDepth, CompiledModule mod)
+    /// <param name="func">The function containing the current instruction.</param>
+    /// <param name="pc">Bytecode offset of the instruction about to execute.</param>
+    /// <param name="frameDepth">Current call-stack depth.</param>
+    /// <param name="mod">The module being executed.</param>
+    /// <param name="hasSourceMap">False while executing an embedded try/catch/finally block (its pc is not in the function's source map).</param>
+    /// <returns>True if execution stopped at a pause point, false to continue.</returns>
+    public bool CheckPause(CompiledFunction func, uint pc, int frameDepth, CompiledModule mod, bool hasSourceMap = true)
     {
-        int curLine = ResolveLineFromSourceMap(functionName, pc, mod);
+        if (_abortRequested) return false;
 
-        // After resuming, skip the breakpoint check once so a breakpoint on the
-        // current instruction doesn't re-fire immediately. Stepping checks stay
-        // active — they are line/depth based and must not lose their landing spot.
-        bool skipBreakpointOnce = false;
-        if (_justResumed)
+        StepMode step;
+        lock (_lock) step = _stepMode;
+        bool anyHits = _hasResolvedHits;
+
+        // Fast path: no breakpoints, no stepping, no pause request — do not
+        // touch source maps or take locks on the instruction hot path.
+        if (!_pauseRequested && step == StepMode.None && !anyHits)
+            return false;
+
+        string file = "";
+        int line = 0;
+        int column = 0;
+        bool isEntry = false;
+        if (hasSourceMap && func.SourceMap != null && func.SourceMap.Count > 0)
         {
-            _justResumed = false;
-            skipBreakpointOnce = true;
+            ResolveLocation(func, pc, out line, out column, out file, out isEntry);
+        }
+        else
+        {
+            hasSourceMap = false;
         }
 
-        // Check if a pause was requested (Ctrl+C or pause button)
+        // Manual pause request (Pause button / Ctrl+C).
         if (_pauseRequested)
         {
             _pauseRequested = false;
-            _resumeEvent.Reset();
-            LastPausedLine = curLine;
-            OnPause?.Invoke(this, new DebugPauseEventArgs
-            {
-                Reason = "pause",
-                File = ResolveFileFromSourceMap(functionName, pc, mod),
-                Line = curLine,
-            });
-            _resumeEvent.Wait();
-            return true;
-        }
-
-        // Check breakpoints
-        if (!skipBreakpointOnce && IsBreakpointHit(functionName, pc, out var file, out int line))
-        {
-            _resumeEvent.Reset();
-            LastPausedLine = line;
-            OnPause?.Invoke(this, new DebugPauseEventArgs
-            {
-                Reason = "breakpoint",
-                File = file ?? "",
-                Line = line,
-            });
-            _resumeEvent.Wait();
-            return true;
-        }
-
-        // Check stepping
-        if (ShouldStepPause(frameDepth, curLine))
-        {
-            _resumeEvent.Reset();
             ClearStep();
-            LastPausedLine = curLine;
-            OnPause?.Invoke(this, new DebugPauseEventArgs
-            {
-                Reason = "step",
-                File = ResolveFileFromSourceMap(functionName, pc, mod),
-                Line = curLine,
-            });
-            _resumeEvent.Wait();
-            return true;
+            return PauseAt("pause", file, line, column, pc, func, "pause");
+        }
+
+        if (hasSourceMap && IsBreakpointHit(func, pc, out var bpFile, out int bpLine))
+        {
+            return PauseAt("breakpoint", bpFile, bpLine, column, pc, func, "breakpoint");
+        }
+
+        if (step != StepMode.None && ShouldStepPause(frameDepth, isEntry, hasSourceMap))
+        {
+            ClearStep();
+            return PauseAt("step", file, line, column, pc, func, "step");
         }
 
         return false;
     }
 
-    /// <summary>
-    /// Called by the DAP server to resume execution after a pause.
-    /// </summary>
-    public void Resume(StepMode? stepMode = null)
+    private bool PauseAt(string reason, string file, int line, int column, uint pc, CompiledFunction func, string _)
     {
-        if (stepMode.HasValue)
+        _resumeEvent.Reset();
+        LastPausedLine = line;
+        LastPausedFile = file;
+        LastPausedPc = pc;
+        OnPause?.Invoke(this, new DebugPauseEventArgs
         {
-            switch (stepMode.Value)
-            {
-                case StepMode.StepIn: ConfigureStepIn(); break;
-                case StepMode.StepOver: ConfigureStepOver(0); break;
-                case StepMode.StepOut: ConfigureStepOut(0); break;
-            }
-        }
-        _justResumed = true;
+            Reason = reason,
+            File = file ?? "",
+            Line = line,
+            Column = column,
+            Pc = pc,
+        });
+        _resumeEvent.Wait();
+        return true;
+    }
+
+    /// <summary>Called by the DAP server to resume execution after a pause.</summary>
+    public void Resume()
+    {
+        _pauseRequested = false;
         _resumeEvent.Set();
     }
 
@@ -346,42 +444,45 @@ public class InterpreterDebugState
 
     // ── Helpers ────────────────────────────────────────────────────
 
-    private static string ResolveFileFromSourceMap(string functionName, uint pc, CompiledModule mod)
+    /// <summary>Largest source-map entry with Offset &lt;= pc; marks statement entry when Offset == pc.</summary>
+    public static SourceMapEntry? ResolveLocation(CompiledFunction func, uint pc, out bool isEntry)
     {
-        foreach (var func in mod.Functions)
+        isEntry = false;
+        var map = func.SourceMap;
+        if (map == null || map.Count == 0) return null;
+        // Maps are appended in increasing offset order: binary search for the
+        // last entry whose offset is <= pc.
+        int lo = 0, hi = map.Count - 1, bestIdx = -1;
+        while (lo <= hi)
         {
-            if (func.DebugName != functionName) continue;
-            if (func.SourceMap == null) continue;
-            SourceMapEntry? best = null;
-            foreach (var e in func.SourceMap)
+            int mid = lo + ((hi - lo) >> 1);
+            if (map[mid].Offset <= pc)
             {
-                if (e.Offset <= pc) best = e;
-                else break;
+                bestIdx = mid;
+                lo = mid + 1;
             }
-            if (best != null && !string.IsNullOrEmpty(best.Text) && File.Exists(best.Text)) return best.Text;
+            else
+            {
+                hi = mid - 1;
+            }
         }
-        return "";
+        if (bestIdx < 0) return null;
+        var best = map[bestIdx];
+        if (best.Offset == pc) isEntry = true;
+        return best;
     }
 
-    private static int ResolveLineFromSourceMap(string functionName, uint pc, CompiledModule mod)
+    private static void ResolveLocation(CompiledFunction func, uint pc, out int line, out int column, out string file, out bool isEntry)
     {
-        foreach (var func in mod.Functions)
-        {
-            if (func.DebugName != functionName) continue;
-            if (func.SourceMap == null) continue;
-            SourceMapEntry? best = null;
-            foreach (var e in func.SourceMap)
-            {
-                if (e.Offset <= pc) best = e;
-                else break;
-            }
-            if (best != null) return best.Line;
-        }
-        return 0;
+        var entry = ResolveLocation(func, pc, out isEntry);
+        line = entry?.Line ?? 0;
+        column = entry?.Column ?? 0;
+        file = entry?.File ?? "";
     }
 
     /// <summary>
     /// Builds a list of debug frames from the interpreter's frame stack.
+    /// Locals are copied so the snapshot stays valid after execution resumes.
     /// </summary>
     public static List<DebugFrame> BuildFrames(IReadOnlyList<Frame> frames, uint currentPc, CompiledModule mod)
     {
@@ -392,19 +493,16 @@ public class InterpreterDebugState
             var pc = i == frames.Count - 1 ? currentPc : f.RetPc;
             string file = "";
             int line = 0;
+            int column = 0;
 
-            if (f.Func.SourceMap != null)
+            if (f.Func.SourceMap != null && f.Func.SourceMap.Count > 0)
             {
-                SourceMapEntry? best = null;
-                foreach (var e in f.Func.SourceMap)
+                var entry = ResolveLocation(f.Func, pc, out _);
+                if (entry != null)
                 {
-                    if (e.Offset <= pc) best = e;
-                    else break;
-                }
-                if (best != null)
-                {
-                    line = best.Line;
-                    if (!string.IsNullOrEmpty(best.Text) && File.Exists(best.Text)) file = best.Text;
+                    line = entry.Line;
+                    column = entry.Column;
+                    file = entry.File ?? "";
                 }
             }
 
@@ -413,9 +511,10 @@ public class InterpreterDebugState
                 Name = f.Func.DebugName,
                 File = file,
                 Line = line,
+                Column = column,
                 FrameIndex = (uint)i,
                 Func = f.Func,
-                Locals = f.Locals,
+                Locals = f.Locals != null ? (Value[])f.Locals.Clone() : Array.Empty<Value>(),
                 ArgCount = (int)f.Func.NumParams
             });
         }

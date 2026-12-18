@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -13,38 +16,55 @@ using ObjektRT.Core.Model;
 namespace ObjectRT.Dap;
 
 /// <summary>
-/// Debug Adapter Protocol (DAP) server. Communicates over stdin/stdout using
-/// JSON-RPC. Language-agnostic: an <see cref="IDapProgramLoader"/> supplied by
-/// the host prepares the program (a frontend compiles its own sources and
-/// wires its runtime); the adapter itself drives breakpoints, stepping and
-/// inspection through <see cref="ObjectRT.VM.InterpreterDebugState"/>.
+/// Debug Adapter Protocol (DAP) server. Communicates over byte streams using
+/// Content-Length framed UTF-8 JSON. Language-agnostic: an
+/// <see cref="IDapProgramLoader"/> supplied by the host compiles the launch
+/// target and wires its runtime; the adapter itself drives breakpoints,
+/// stepping and inspection through
+/// <see cref="ObjectRT.VM.InterpreterDebugState"/>.
 /// </summary>
 public class DapServer
 {
-    private readonly TextReader _stdin;
-    private readonly TextWriter _stdout;
+    private readonly Stream _input;
+    private readonly Stream _output;
     private readonly IDapProgramLoader _loader;
-    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly object _writeLock = new();
     private int _seq;
 
-    // ── Debug state ────────────────────────────────────────────────
-    private readonly List<Frame> _emptyFrames = new();
+    // ── Client capabilities ────────────────────────────────────────
+    private bool _linesStartAt1 = true;
+    private bool _columnsStartAt1 = true;
+    private string _pathFormat = "path";
+
+    // ── Session state ──────────────────────────────────────────────
     private Interpreter? _interpreter;
     private CompiledModule? _module;
     private InterpreterDebugState? _debugState;
     private Task? _runTask;
     private CancellationTokenSource? _cts;
     private volatile bool _exitRequested;
-    private readonly Dictionary<int, (string file, int line, int col)> _variableRefs = new();
-    private int _nextVarRef = 1;   // DAP reserves 0 as "not expandable"
-    private readonly Dictionary<string, List<Breakpoint>> _breakpointsByFile = new();
     private string? _launchProgram;
-    private Dictionary<uint, string>? _staticNames;   // flat static slot -> "Type.field"
+    private string? _pendingLaunchProgram;
+    private bool _programStarted;
+    private bool _runActive;
+    private int _terminatedSent;
+    private Dictionary<uint, string>? _staticNames;
+    private Dictionary<string, uint>? _staticSlots;
 
-    public DapServer(TextReader stdin, TextWriter stdout, IDapProgramLoader loader)
+    // ── Paused snapshot / variable refs (guarded by _stateLock) ────
+    private readonly object _stateLock = new();
+    private PausedSnapshot? _paused;
+    private readonly Dictionary<int, VarRef> _variableRefs = new();
+    private int _nextVarRef = 1;   // DAP reserves 0 as "not expandable"
+
+    // ── Breakpoints ────────────────────────────────────────────────
+    private readonly Dictionary<string, List<Breakpoint>> _breakpointsByFile = new();
+    private int _nextBreakpointId = 1;
+
+    public DapServer(Stream input, Stream output, IDapProgramLoader loader)
     {
-        _stdin = stdin;
-        _stdout = stdout;
+        _input = input is BufferedStream ? input : new BufferedStream(input, 8192);
+        _output = output;
         _loader = loader;
     }
 
@@ -55,7 +75,20 @@ public class DapServer
         DapLog.Write($"=== adapter start pid={Environment.ProcessId} cwd={Directory.GetCurrentDirectory()}");
         while (!ct.IsCancellationRequested && !_exitRequested)
         {
-            var msg = await ReadMessageAsync(ct);
+            DapMessage? msg;
+            try
+            {
+                msg = await ReadMessageAsync(ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                DapLog.Write($"read failed: {ex.Message}");
+                break;
+            }
             if (msg == null) { DapLog.Write("stdin EOF, exiting run loop"); break; }
 
             try
@@ -65,7 +98,7 @@ public class DapServer
             catch (Exception ex)
             {
                 DapLog.Write($"ERROR handling '{msg.Command}': {ex}");
-                await SendErrorResponseAsync(msg.Seq, msg.Command, ex.Message);
+                SendErrorResponse(msg.Seq, msg.Command, ex.Message);
             }
         }
         DapLog.Write("=== adapter exit");
@@ -73,57 +106,113 @@ public class DapServer
 
     private async Task<DapMessage?> ReadMessageAsync(CancellationToken ct)
     {
-        // DAP uses Content-Length header (like LSP)
         while (true)
         {
-            string? header = await _stdin.ReadLineAsync(ct);
-            if (header == null) return null;
-
-            if (header.StartsWith("Content-Length:"))
+            int? contentLength = null;
+            while (true)
             {
-                int len = int.Parse(header.Substring("Content-Length:".Length).Trim());
-                await _stdin.ReadLineAsync(ct); // empty line
-                var buf = new char[len];
-                int read = 0;
-                while (read < len)
+                string? line = await ReadHeaderLineAsync(ct);
+                if (line == null) return null;
+                if (line.Length == 0) break; // blank line ends headers
+                int colon = line.IndexOf(':');
+                if (colon <= 0) continue;
+                string name = line[..colon].Trim();
+                string value = line[(colon + 1)..].Trim();
+                if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
                 {
-                    int n = await _stdin.ReadAsync(buf, read, len - read);
-                    if (n == 0) return null;
-                    read += n;
+                    if (!int.TryParse(value, out int parsedLen) || parsedLen < 0)
+                    {
+                        DapLog.Write($"bad Content-Length header: {line}");
+                        contentLength = -1;
+                    }
+                    else
+                    {
+                        contentLength = parsedLen;
+                    }
                 }
-                var json = new string(buf);
-                DapLog.Write($">>> {json}");
-                try
-                {
-                    return JsonSerializer.Deserialize<DapMessage>(json);
-                }
-                catch (JsonException ex)
-                {
-                    DapLog.Write($"malformed frame dropped: {ex.Message}");
-                    continue;
-                }
+            }
+
+            if (contentLength is null or < 0)
+            {
+                DapLog.Write("frame without valid Content-Length; skipping");
+                continue;
+            }
+
+            int len = contentLength.Value;
+            var buffer = new byte[len];
+            int read = 0;
+            while (read < len)
+            {
+                int n = await _input.ReadAsync(buffer.AsMemory(read, len - read), ct);
+                if (n == 0) return null;
+                read += n;
+            }
+
+            string json = Encoding.UTF8.GetString(buffer);
+            DapLog.Write($">>> {json}");
+            try
+            {
+                return JsonSerializer.Deserialize<DapMessage>(json);
+            }
+            catch (JsonException ex)
+            {
+                DapLog.Write($"malformed frame dropped: {ex.Message}");
+                continue;
             }
         }
     }
 
-    private async Task SendMessageAsync(Func<object> makeMsg)
+    private async Task<string?> ReadHeaderLineAsync(CancellationToken ct)
     {
-        await _writeLock.WaitAsync();
-        try
+        var bytes = new List<byte>(64);
+        var one = new byte[1];
+        while (true)
+        {
+            int n = await _input.ReadAsync(one.AsMemory(0, 1), ct);
+            if (n == 0)
+                return bytes.Count == 0 ? null : Encoding.UTF8.GetString(bytes.ToArray());
+            byte b = one[0];
+            if (b == (byte)'\n')
+            {
+                if (bytes.Count > 0 && bytes[^1] == (byte)'\r') bytes.RemoveAt(bytes.Count - 1);
+                return Encoding.UTF8.GetString(bytes.ToArray());
+            }
+            bytes.Add(b);
+            if (bytes.Count > 64 * 1024)
+            {
+                DapLog.Write("header line too long");
+                return null;
+            }
+        }
+    }
+
+    /// <summary>Writes one framed message. Synchronous + serialized so events
+    /// from the interpreter thread and responses from the message loop keep
+    /// their real order (output before stopped before terminated).</summary>
+    private void SendMessage(Func<object> makeMsg)
+    {
+        lock (_writeLock)
         {
             string json = JsonSerializer.Serialize(makeMsg());
             DapLog.Write($"<<< {json}");
             byte[] bytes = Encoding.UTF8.GetBytes(json);
-            await _stdout.WriteAsync($"Content-Length: {bytes.Length}\r\n\r\n");
-            await _stdout.WriteAsync(json);
-            await _stdout.FlushAsync();
+            byte[] header = Encoding.ASCII.GetBytes($"Content-Length: {bytes.Length}\r\n\r\n");
+            try
+            {
+                _output.Write(header, 0, header.Length);
+                _output.Write(bytes, 0, bytes.Length);
+                _output.Flush();
+            }
+            catch (Exception ex)
+            {
+                DapLog.Write($"send failed: {ex.Message}");
+            }
         }
-        finally { _writeLock.Release(); }
     }
 
-    private async Task SendResponseAsync(DapMessage request, object? body = null)
+    private void SendResponse(DapMessage request, object? body = null)
     {
-        await SendMessageAsync(() => new
+        SendMessage(() => new
         {
             seq = Interlocked.Increment(ref _seq),
             request_seq = request.Seq,
@@ -134,9 +223,9 @@ public class DapServer
         });
     }
 
-    private async Task SendErrorResponseAsync(int seq, string command, string message)
+    private void SendErrorResponse(int seq, string command, string message)
     {
-        await SendMessageAsync(() => new
+        SendMessage(() => new
         {
             seq = Interlocked.Increment(ref _seq),
             request_seq = seq,
@@ -147,9 +236,9 @@ public class DapServer
         });
     }
 
-    private async Task SendEventAsync(string ev, object? body = null)
+    private void SendEvent(string ev, object? body = null)
     {
-        await SendMessageAsync(() => new
+        SendMessage(() => new
         {
             seq = Interlocked.Increment(ref _seq),
             type = "event",
@@ -158,9 +247,9 @@ public class DapServer
         });
     }
 
-    private async Task SendOutputAsync(string category, string text)
+    private void SendOutput(string category, string text)
     {
-        await SendEventAsync("output", new { category, text = text.EndsWith('\n') ? text : text + "\n" });
+        SendEvent("output", new { category, text = text.EndsWith('\n') ? text : text + "\n" });
     }
 
     // ── Message dispatch ───────────────────────────────────────────
@@ -169,36 +258,41 @@ public class DapServer
     {
         switch (msg.Command)
         {
-            case "initialize": await HandleInitializeAsync(msg); break;
+            case "initialize": HandleInitialize(msg); break;
             case "launch": await HandleLaunchAsync(msg, ct); break;
-            case "setBreakpoints": await HandleSetBreakpointsAsync(msg); break;
-            case "setExceptionBreakpoints": await SendResponseAsync(msg, new { breakpoints = Array.Empty<object>() }); break;
-            case "configurationDone": await SendResponseAsync(msg); break;
-            case "cancel": await SendResponseAsync(msg); break;
-            case "threads": await HandleThreadsAsync(msg); break;
-            case "stackTrace": await HandleStackTraceAsync(msg); break;
-            case "scopes": await HandleScopesAsync(msg); break;
-            case "variables": await HandleVariablesAsync(msg); break;
-            case "evaluate": await HandleEvaluateAsync(msg); break;
-            case "source": await SendResponseAsync(msg, new { content = "", mimeType = "text/plain" }); break;
-            case "continue": await HandleContinueAsync(msg); break;
-            case "next": await HandleNextAsync(msg); break;
-            case "stepIn": await HandleStepInAsync(msg); break;
-            case "stepOut": await HandleStepOutAsync(msg); break;
-            case "pause": await HandlePauseAsync(msg); break;
-            case "terminate": await HandleTerminateAsync(msg); break;
-            case "disconnect": await HandleDisconnectAsync(msg); break;
+            case "setBreakpoints": HandleSetBreakpoints(msg); break;
+            case "setExceptionBreakpoints": SendResponse(msg, new { breakpoints = Array.Empty<object>() }); break;
+            case "configurationDone": HandleConfigurationDone(msg); break;
+            case "cancel": SendResponse(msg); break;
+            case "threads": HandleThreads(msg); break;
+            case "stackTrace": HandleStackTrace(msg); break;
+            case "scopes": HandleScopes(msg); break;
+            case "variables": HandleVariables(msg); break;
+            case "evaluate": HandleEvaluate(msg); break;
+            case "source": HandleSource(msg); break;
+            case "continue": HandleResume(msg, "continue"); break;
+            case "next": HandleResume(msg, "next"); break;
+            case "stepIn": HandleResume(msg, "stepIn"); break;
+            case "stepOut": HandleResume(msg, "stepOut"); break;
+            case "pause": HandlePause(msg); break;
+            case "terminate": HandleTerminate(msg); break;
+            case "disconnect": HandleDisconnect(msg); break;
             default:
-                await SendErrorResponseAsync(msg.Seq, msg.Command, $"Unknown command: {msg.Command}");
+                SendErrorResponse(msg.Seq, msg.Command, $"Unknown command: {msg.Command}");
                 break;
         }
     }
 
     // ── Handlers ───────────────────────────────────────────────────
 
-    private async Task HandleInitializeAsync(DapMessage msg)
+    private void HandleInitialize(DapMessage msg)
     {
-        await SendResponseAsync(msg,new
+        var args = msg.Arguments;
+        _linesStartAt1 = GetBool(args, "linesStartAt1", true);
+        _columnsStartAt1 = GetBool(args, "columnsStartAt1", true);
+        _pathFormat = GetString(args, "pathFormat") ?? "path";
+
+        SendResponse(msg, new
         {
             supportsConfigurationDoneRequest = true,
             supportsStepInRequest = true,
@@ -206,7 +300,8 @@ public class DapServer
             supportsSteppingGranularity = false,
             supportsEvaluateForHovers = true,
             supportsTerminateRequest = true,
-            supportsCancelRequest = true,
+            supportsCancelRequest = false,
+            supportsSourceRequest = true,
             supportsModulesRequest = false,
             supportsDataBreakpoints = false,
             supportsInstructionBreakpoints = false,
@@ -217,12 +312,17 @@ public class DapServer
     private async Task HandleLaunchAsync(DapMessage msg, CancellationToken ct)
     {
         var args = msg.Arguments;
-        string? program = GetArg<string>(args, "program");
-        string? cwd = GetArg<string>(args, "cwd");
+        string? program = GetString(args, "program");
+        string? cwd = GetString(args, "cwd");
 
         if (program == null)
         {
-            await SendErrorResponseAsync(msg.Seq, msg.Command, "Missing 'program' argument");
+            SendErrorResponse(msg.Seq, msg.Command, "Missing 'program' argument");
+            return;
+        }
+        if (_pendingLaunchProgram != null || _runActive)
+        {
+            SendErrorResponse(msg.Seq, msg.Command, "A debug program is already launched");
             return;
         }
 
@@ -230,21 +330,27 @@ public class DapServer
         {
             if (!Directory.Exists(cwd))
             {
-                await SendErrorResponseAsync(msg.Seq, msg.Command, $"Working directory not found: {cwd}");
+                SendErrorResponse(msg.Seq, msg.Command, $"Working directory not found: {cwd}");
                 return;
             }
             Directory.SetCurrentDirectory(cwd);
         }
 
-        program = Path.GetFullPath(program);
+        program = ClientPathToLocal(program);
         _launchProgram = program;
         DapLog.Write($"launch: program={program} cwd={cwd ?? Directory.GetCurrentDirectory()}");
         if (!File.Exists(program))
         {
-            await SendEventAsync("output", new { category = "stderr", text = $"Program not found: {program}\n" });
-            await SendErrorResponseAsync(msg.Seq, msg.Command, $"Program not found: {program}");
+            SendOutput("stderr", $"Program not found: {program}");
+            SendErrorResponse(msg.Seq, msg.Command, $"Program not found: {program}");
             return;
         }
+
+        _module = null;
+        _interpreter = null;
+        _staticNames = null;
+        _staticSlots = null;
+        ClearPausedState();
 
         _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _debugState = new InterpreterDebugState();
@@ -252,10 +358,28 @@ public class DapServer
         foreach (var kv in _breakpointsByFile)
             _debugState.SetBreakpoints(kv.Key, kv.Value);
 
-        _runTask = RunProgramOnDedicatedStackAsync(program);
+        Interlocked.Exchange(ref _terminatedSent, 0);
+        _pendingLaunchProgram = program;
+        _programStarted = false;
 
-        await SendResponseAsync(msg);
-        await SendEventAsync("initialized");
+        SendResponse(msg);
+        SendEvent("initialized");
+    }
+
+    private void HandleConfigurationDone(DapMessage msg)
+    {
+        SendResponse(msg);
+        if (_pendingLaunchProgram != null && !_programStarted)
+        {
+            _programStarted = true;
+            _runActive = true;
+            var program = _pendingLaunchProgram;
+            _pendingLaunchProgram = null;
+            _runTask = RunProgramOnDedicatedStackAsync(program);
+            _ = _runTask.ContinueWith(
+                t => DapLog.Write($"run task faulted: {t.Exception}"),
+                TaskContinuationOptions.OnlyOnFaulted);
+        }
     }
 
     private Task RunProgramOnDedicatedStackAsync(string program)
@@ -280,69 +404,97 @@ public class DapServer
 
     private async Task RunProgramAsync(string program)
     {
+        bool error = false;
+        string? errorText = null;
+        bool aborted = false;
         try
         {
             DapLog.Write($"program starting: {program}");
-
             var prog = await _loader.LoadAsync(program, EmitOutput, _cts?.Token ?? default);
-            var loadedMod = prog.Module;
+            if (_debugState?.AbortRequested == true || _cts?.IsCancellationRequested == true)
+            {
+                aborted = true;
+                return;
+            }
 
+            var loadedMod = prog.Module;
             var interp = prog.Interpreter;
             interp.DebugState = _debugState;
             _module = loadedMod;
             _staticNames = BuildStaticNameMap(loadedMod);
+            _staticSlots = null;
             _interpreter = interp;
 
-            // Resolve breakpoints against source maps
             _debugState!.ResolveBreakpoints(loadedMod);
-            foreach (var kv in _breakpointsByFile)
-                foreach (var bp in kv.Value)
-                    if (bp.Verified)
-                        await SendEventAsync("breakpoint", new
-                        {
-                            reason = "changed",
-                            breakpoint = new { verified = true, line = bp.Line, column = bp.Column }
-                        });
+            EmitAllBreakpointChangedEvents();
 
-            // Run
             var result = interp.Run();
-            DapLog.Write($"program finished: {(result.IsError ? result.Error.Message : "ok")}");
-
-            if (result.IsError)
+            if (_debugState?.AbortRequested == true || _cts?.IsCancellationRequested == true)
             {
-                string text = result.Error.Message;
-                await SendOutputAsync("stderr", $"runtime error: {text}");
-                await SendEventAsync("terminated", new { reason = "error", text });
+                aborted = true;
                 return;
             }
 
-            await SendEventAsync("terminated", new { reason = "normal" });
+            DapLog.Write($"program finished: {(result.IsError ? result.Error.Message : "ok")}");
+            if (result.IsError)
+            {
+                error = true;
+                errorText = result.Error.Message;
+                SendOutput("stderr", $"runtime error: {errorText}");
+            }
         }
         catch (DapLoadException ex)
         {
-            await SendOutputAsync("stderr", ex.Message);
+            error = true;
+            errorText = ex.Message;
             DapLog.Write($"load failed: {ex.Message.ReplaceLineEndings(" | ")}");
-            await SendEventAsync("terminated", new { reason = "error", text = ex.Message });
+            SendOutput("stderr", ex.Message);
         }
         catch (Exception ex)
         {
+            error = true;
+            errorText = ex.Message;
             DapLog.Write($"program crashed: {ex}");
-            await SendOutputAsync("stderr", ex.Message);
-            await SendEventAsync("terminated", new { reason = "error", text = ex.Message });
+            SendOutput("stderr", ex.Message);
         }
+        finally
+        {
+            _runActive = false;
+            ClearPausedState();
+            if (aborted)
+            {
+                SendTerminatedOnce(new { reason = "terminated" });
+            }
+            else
+            {
+                SendMessage(() => new
+                {
+                    seq = Interlocked.Increment(ref _seq),
+                    type = "event",
+                    @event = "exited",
+                    body = new { exitCode = error ? 1 : 0 }
+                });
+                SendTerminatedOnce(new { reason = error ? "error" : "normal", text = errorText });
+            }
+        }
+    }
+
+    private void SendTerminatedOnce(object? body = null)
+    {
+        if (Interlocked.Exchange(ref _terminatedSent, 1) != 0) return;
+        SendEvent("terminated", body);
     }
 
     // ── Guest console output ───────────────────────────────────────
 
-    /// <summary>Forwards guest program output to the client as an output event.</summary>
+    /// <summary>Forwards guest program output to the client as an output event.
+    /// Runs on the guest/interpreter thread; the write lock preserves order
+    /// relative to stopped/terminated events.</summary>
     private void EmitOutput(string category, string text)
     {
         if (string.IsNullOrEmpty(text)) return;
-        _ = Task.Run(async () =>
-        {
-            try { await SendOutputAsync(category, text); }
-            catch (Exception ex) { DapLog.Write($"output event dropped: {ex.Message}"); }
-        });
+        try { SendOutput(category, text); }
+        catch (Exception ex) { DapLog.Write($"output event dropped: {ex.Message}"); }
     }
 
     private static Dictionary<uint, string>? BuildStaticNameMap(CompiledModule module)
@@ -354,73 +506,98 @@ public class DapServer
         return reverse;
     }
 
-    private async Task HandleSetBreakpointsAsync(DapMessage msg)
+    private void HandleSetBreakpoints(DapMessage msg)
     {
         var args = msg.Arguments;
         string file = "";
-        var sourceEl = GetArg<JsonElement>(args, "source");
-        if (sourceEl.ValueKind == JsonValueKind.Object
+        if (args is { ValueKind: JsonValueKind.Object } a
+            && a.TryGetProperty("source", out var sourceEl)
+            && sourceEl.ValueKind == JsonValueKind.Object
             && sourceEl.TryGetProperty("path", out var pathEl)
             && pathEl.ValueKind == JsonValueKind.String)
         {
-            file = pathEl.GetString() ?? "";
+            file = ClientPathToLocal(pathEl.GetString() ?? "");
         }
-        var breakpoints = GetArg<List<JsonElement>>(args, "breakpoints");
 
         var bps = new List<Breakpoint>();
-
-        if (breakpoints != null)
+        if (args is { ValueKind: JsonValueKind.Object } argsObj
+            && argsObj.TryGetProperty("breakpoints", out var bpArray)
+            && bpArray.ValueKind == JsonValueKind.Array)
         {
-            foreach (var bp in breakpoints)
+            foreach (var bp in bpArray.EnumerateArray())
             {
-                int line = bp.GetProperty("line").GetInt32();
-                int col = bp.TryGetProperty("column", out var c) ? c.GetInt32() : 0;
-                bps.Add(new Breakpoint { File = file, Line = line, Column = col });
+                if (bp.ValueKind != JsonValueKind.Object) continue;
+                int line = GetElementInt(bp, "line", 0);
+                if (line <= 0) continue;
+                int col = GetElementInt(bp, "column", 0);
+                bps.Add(new Breakpoint
+                {
+                    Id = _nextBreakpointId++,
+                    File = file,
+                    Line = ToInternalLine(line),
+                    Column = col > 0 ? ToInternalColumn(col) : 0
+                });
             }
         }
 
-        _breakpointsByFile[file] = bps;
-
+        string key = NormalizePath(file);
+        _breakpointsByFile[key] = bps;
         _debugState?.SetBreakpoints(file, bps);
+        if (_debugState != null && _module != null)
+            _debugState.ResolveBreakpoints(_module);
 
-        // Verify breakpoints against source maps
-        if (_module != null)
-            _debugState?.ResolveBreakpoints(_module);
-
-        var verified = bps.Select(b => new
-        {
-            verified = b.Verified,
-            line = b.Line,
-            column = b.Column,
-            source = new { path = file }
-        }).ToList();
-
-        await SendResponseAsync(msg,new { breakpoints = verified });
+        var verified = bps.Select(BreakpointBody).ToList();
+        SendResponse(msg, new { breakpoints = verified });
     }
 
-    private async Task HandleThreadsAsync(DapMessage msg)
+    private object BreakpointBody(Breakpoint bp)
     {
-        await SendResponseAsync(msg,new
+        int resolved = bp.Verified && bp.ResolvedLine > 0 ? bp.ResolvedLine : bp.Line;
+        return new
+        {
+            id = bp.Id,
+            verified = bp.Verified,
+            line = ToClientLine(resolved),
+            column = ToClientColumn(bp.Column),
+            source = new { path = SourcePathOut(bp.File) },
+            message = bp.Message
+        };
+    }
+
+    private void EmitAllBreakpointChangedEvents()
+    {
+        foreach (var bps in _breakpointsByFile.Values)
+            foreach (var bp in bps)
+                SendEvent("breakpoint", new { reason = "changed", breakpoint = BreakpointBody(bp) });
+    }
+
+    private void HandleThreads(DapMessage msg)
+    {
+        SendResponse(msg, new
         {
             threads = new[] { new { id = 1, name = "main" } }
         });
     }
 
-    private async Task HandleStackTraceAsync(DapMessage msg)
+    private void HandleStackTrace(DapMessage msg)
     {
-        if (_interpreter == null || _module == null)
+        var paused = GetPausedSnapshot();
+        if (paused == null || paused.Frames.Count == 0)
         {
-            await SendResponseAsync(msg,new { stackFrames = Array.Empty<object>(), totalFrames = 0 });
+            SendResponse(msg, new { stackFrames = Array.Empty<object>(), totalFrames = 0 });
             return;
         }
 
-        var frames = InterpreterDebugState.BuildFrames(
-            new List<Frame>(_interpreter.Frames), _interpreter.CurrentPc, _module);
+        int startFrame = Math.Max(0, GetInt(msg.Arguments, "startFrame", 0));
+        int levels = GetInt(msg.Arguments, "levels", 0);
+        var all = paused.Frames;
+        int end = levels > 0 ? Math.Min(all.Count, startFrame + levels) : all.Count;
 
         var stackFrames = new List<object>();
-        foreach (var f in frames)
+        for (int i = startFrame; i < end; i++)
         {
-            string frameFile = !string.IsNullOrEmpty(f.File) && File.Exists(f.File)
+            var f = all[i];
+            string frameFile = !string.IsNullOrEmpty(f.File)
                 ? f.File
                 : (_launchProgram != null && File.Exists(_launchProgram) ? _launchProgram : "");
             if (frameFile.Length > 0)
@@ -429,9 +606,9 @@ public class DapServer
                 {
                     id = (int)f.FrameIndex,
                     name = f.Name,
-                    line = f.Line,
-                    column = f.Column,
-                    source = new { path = frameFile }
+                    line = ToClientLine(f.Line),
+                    column = ToClientColumn(f.Column),
+                    source = new { path = SourcePathOut(frameFile), name = Path.GetFileName(frameFile) }
                 });
             }
             else
@@ -440,170 +617,224 @@ public class DapServer
                 {
                     id = (int)f.FrameIndex,
                     name = f.Name,
-                    line = f.Line,
-                    column = f.Column
+                    line = ToClientLine(f.Line),
+                    column = ToClientColumn(f.Column)
                 });
             }
         }
 
-        await SendResponseAsync(msg,new
+        SendResponse(msg, new
         {
             stackFrames,
-            totalFrames = stackFrames.Count
+            totalFrames = all.Count
         });
     }
 
-    private async Task HandleScopesAsync(DapMessage msg)
+    private void HandleScopes(DapMessage msg)
     {
-        var args = msg.Arguments;
-        int frameId = GetArg<int>(args, "frameId");
+        int frameId = GetInt(msg.Arguments, "frameId", -1);
+        var paused = GetPausedSnapshot();
+        if (paused == null || paused.FindFrame(frameId) == null)
+        {
+            SendResponse(msg, new { scopes = Array.Empty<object>() });
+            return;
+        }
 
         var scopes = new List<object>();
+        int argRef = AllocateVarRef("arguments", frameId, 0);
+        scopes.Add(new { name = "Arguments", variablesReference = argRef, expensive = false });
+        int localRef = AllocateVarRef("locals", frameId, 0);
+        scopes.Add(new { name = "Locals", variablesReference = localRef, expensive = false });
+        int staticRef = AllocateVarRef("statics", frameId, 0);
+        scopes.Add(new { name = "Module Statics", variablesReference = staticRef, expensive = false });
 
-        // Arguments scope
-        int argVarRef = _nextVarRef++;
-        _variableRefs[argVarRef] = ("arguments", frameId, 0);
-        scopes.Add(new
-        {
-            name = "Arguments",
-            variablesReference = argVarRef,
-            expensive = false
-        });
-
-        // Locals scope
-        int localVarRef = _nextVarRef++;
-        _variableRefs[localVarRef] = ("locals", frameId, 0);
-        scopes.Add(new
-        {
-            name = "Locals",
-            variablesReference = localVarRef,
-            expensive = false
-        });
-
-        // Module statics scope
-        int staticVarRef = _nextVarRef++;
-        _variableRefs[staticVarRef] = ("statics", frameId, 0);
-        scopes.Add(new
-        {
-            name = "Module Statics",
-            variablesReference = staticVarRef,
-            expensive = false
-        });
-
-        await SendResponseAsync(msg,new { scopes });
+        SendResponse(msg, new { scopes });
     }
 
-    private async Task HandleVariablesAsync(DapMessage msg)
+    private void HandleVariables(DapMessage msg)
     {
-        var args = msg.Arguments;
-        int varRef = GetArg<int>(args, "variablesReference");
+        int varRef = GetInt(msg.Arguments, "variablesReference", 0);
+        int start = Math.Max(0, GetInt(msg.Arguments, "start", 0));
+        int count = Math.Max(0, GetInt(msg.Arguments, "count", 0));
 
-        if (!_variableRefs.TryGetValue(varRef, out var info))
+        PausedSnapshot? paused;
+        VarRef info = default;
+        bool hasRef;
+        lock (_stateLock)
         {
-            await SendResponseAsync(msg,new { variables = Array.Empty<object>() });
+            paused = _paused;
+            hasRef = _variableRefs.TryGetValue(varRef, out info);
+        }
+
+        if (!hasRef || paused == null)
+        {
+            SendResponse(msg, new { variables = Array.Empty<object>() });
             return;
         }
 
-        var (kind, frameId, _) = info;
-        var variables = new List<object>();
-
-        if (_interpreter == null || _module == null)
+        var items = BuildVariables(info, paused);
+        if (start > 0 || count > 0)
         {
-            await SendResponseAsync(msg,new { variables });
-            return;
+            var sliced = items.Skip(start);
+            if (count > 0) sliced = sliced.Take(count);
+            items = sliced.ToList();
         }
 
-        var frames = _interpreter.Frames;
-        if (frameId < 0 || frameId >= frames.Count)
+        var variables = items.Select(v => new
         {
-            await SendResponseAsync(msg,new { variables });
-            return;
-        }
+            name = v.Name,
+            value = v.Value,
+            type = v.Type,
+            variablesReference = v.VariablesReference
+        }).ToList();
 
-        var frame = frames[frameId];
+        SendResponse(msg, new { variables });
+    }
 
-        switch (kind)
+    private List<VariableItem> BuildVariables(VarRef info, PausedSnapshot paused)
+    {
+        var items = new List<VariableItem>();
+        if (_interpreter == null || _module == null) return items;
+
+        switch (info.Kind)
         {
             case "arguments":
-                for (int i = 0; i < frame.Func.NumParams && i < frame.Locals.Length; i++)
-                {
-                    variables.Add(new
-                    {
-                        name = NameOf(frame.Func.ParamNames, i, "arg"),
-                        value = FormatValue(frame.Locals[i]),
-                        type = GetTypeName(frame.Locals[i]),
-                        variablesReference = 0
-                    });
-                }
-                break;
-
             case "locals":
-                for (int i = 0; i < frame.Func.NumLocals; i++)
+            {
+                var frame = paused.FindFrame(info.FrameId);
+                if (frame == null) return items;
+                var func = frame.Func;
+                if (info.Kind == "arguments")
                 {
-                    int idx = (int)(frame.Func.NumParams + i);
-                    if (idx >= frame.Locals.Length) break;
-                    variables.Add(new
+                    for (int i = 0; i < func.NumParams && i < frame.Locals.Length; i++)
                     {
-                        name = NameOf(frame.Func.LocalNames, i, "local"),
-                        value = FormatValue(frame.Locals[idx]),
-                        type = GetTypeName(frame.Locals[idx]),
-                        variablesReference = 0
-                    });
+                        string name = NameOf(func.ParamNames, i, "arg");
+                        items.Add(DescribeValueItem(name, frame.Locals[i]));
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < func.NumLocals; i++)
+                    {
+                        int idx = (int)(func.NumParams + i);
+                        if (idx >= frame.Locals.Length) break;
+                        string name = NameOf(func.LocalNames, i, "local");
+                        items.Add(DescribeValueItem(name, frame.Locals[idx]));
+                    }
                 }
                 break;
+            }
 
             case "statics":
-                for (int i = 0; i < _interpreter.StaticFields.Length && i < 100; i++)
+            {
+                var statics = paused.Statics;
+                for (int i = 0; i < statics.Length; i++)
                 {
-                    var val = _interpreter.StaticFields[i];
-                    if (val.Tag == ValueTag.Nil) continue;
+                    var val = statics[i];
                     string? staticName = null;
                     _staticNames?.TryGetValue((uint)i, out staticName);
-                    variables.Add(new
-                    {
-                        name = staticName ?? $"static{i}",
-                        value = FormatValue(val),
-                        type = GetTypeName(val),
-                        variablesReference = 0
-                    });
+                    if (val.Tag == ValueTag.Nil && staticName == null) continue;
+                    items.Add(DescribeValueItem(staticName ?? $"static{i}", val));
                 }
                 break;
-        }
+            }
 
-        await SendResponseAsync(msg,new { variables });
+            case "object":
+            {
+                items.AddRange(BuildObjectChildren(info.Handle));
+                break;
+            }
+        }
+        return items;
     }
 
-    private async Task HandleEvaluateAsync(DapMessage msg)
+    private List<VariableItem> BuildObjectChildren(uint handle)
     {
-        var args = msg.Arguments;
-        string? expression = GetArg<string>(args, "expression");
-        int frameHint = GetArg<int>(args, "frameId");
+        var items = new List<VariableItem>();
+        if (_interpreter == null || _module == null) return items;
+        var state = _interpreter.State;
 
-        // Resolve the identifier against real param/local names, starting at
-        // the frame the client pointed at, then walking the rest of the stack.
+        if (ExecutorState.IsExternal(handle))
+        {
+            object? obj = state.GetExternal(handle);
+            if (obj is Array arr)
+            {
+                int limit = Math.Min(arr.Length, 1000);
+                for (int i = 0; i < limit; i++)
+                {
+                    object? elem = arr.GetValue(i);
+                    items.Add(DescribeClrValueItem($"[{i}]", elem));
+                }
+            }
+            else if (obj != null)
+            {
+                items.Add(new VariableItem("Value", Truncate(FormatClrValue(obj)), ClrTypeName(obj), 0));
+            }
+            return items;
+        }
+
+        if (!state.TryGetObjectType(handle, out int typeIdx)
+            || typeIdx < 0 || typeIdx >= _module.Types.Count
+            || !state.TryGetHeapBuffer(handle, out var buf) || buf == null)
+        {
+            return items;
+        }
+
+        var seen = new HashSet<int>();
+        int ti = typeIdx;
+        int guard = 0;
+        while (ti >= 0 && ti < _module.Types.Count && seen.Add(ti) && guard++ < 64)
+        {
+            var t = _module.Types[ti];
+            for (uint i = 0; i < t.FieldCount; i++)
+            {
+                uint fieldIdx = t.FieldOffset + i;
+                if (fieldIdx >= (uint)_module.Fields.Count) break;
+                var f = _module.Fields[(int)fieldIdx];
+                if (f.Offset + 16 > (uint)buf.Length) continue;
+                Value v = MemoryMarshal.Read<Value>(buf.AsSpan((int)f.Offset, 16));
+                items.Add(DescribeValueItem(f.DebugName, v));
+            }
+            ti = t.BaseType;
+        }
+        return items;
+    }
+
+    private void HandleEvaluate(DapMessage msg)
+    {
+        string? expression = GetString(msg.Arguments, "expression");
+        int frameHint = GetInt(msg.Arguments, "frameId", -1);
+
         string result = "Unknown expression";
         string type = "";
         int varRef = 0;
 
-        if (_interpreter != null && !string.IsNullOrWhiteSpace(expression))
+        var paused = GetPausedSnapshot();
+        if (paused != null && !string.IsNullOrWhiteSpace(expression) && _interpreter != null && _module != null)
         {
-            var order = new List<int>();
-            if (frameHint >= 0 && frameHint < _interpreter.Frames.Count) order.Add(frameHint);
-            for (int i = _interpreter.Frames.Count - 1; i >= 0; i--)
-                if (!order.Contains(i)) order.Add(i);
-
-            foreach (var fi in order)
+            var frames = paused.Frames;
+            var order = new List<DebugFrame>();
+            var hinted = frameHint >= 0 ? paused.FindFrame(frameHint) : null;
+            if (hinted != null) order.Add(hinted);
+            foreach (var f in frames)
             {
-                if (TryResolveName(_interpreter.Frames[fi], expression!, out var value))
+                if (!ReferenceEquals(f, hinted)) order.Add(f);
+            }
+
+            foreach (var frame in order)
+            {
+                if (TryResolveExpression(paused, frame, expression!.Trim(), out var value))
                 {
-                    result = FormatValue(value);
-                    type = GetTypeName(value);
+                    var item = DescribeValueItem("", value);
+                    result = item.Value;
+                    type = item.Type;
+                    varRef = item.VariablesReference;
                     break;
                 }
             }
         }
 
-        await SendResponseAsync(msg,new
+        SendResponse(msg, new
         {
             result,
             type,
@@ -611,109 +842,351 @@ public class DapServer
         });
     }
 
-    private async Task HandleContinueAsync(DapMessage msg)
+    private void HandleSource(DapMessage msg)
     {
-        await SendResponseAsync(msg);
-        await SendEventAsync("continued", new { threadId = 1 });
-        _debugState?.Resume();
-    }
-
-    private async Task HandleNextAsync(DapMessage msg)
-    {
-        if (_interpreter != null)
+        var args = msg.Arguments;
+        string? path = null;
+        if (args is { ValueKind: JsonValueKind.Object } a
+            && a.TryGetProperty("source", out var sourceEl)
+            && sourceEl.ValueKind == JsonValueKind.Object
+            && sourceEl.TryGetProperty("path", out var pathEl)
+            && pathEl.ValueKind == JsonValueKind.String)
         {
-            _debugState?.ConfigureStepOver(_interpreter.Frames.Count);
+            path = pathEl.GetString();
         }
-        await SendResponseAsync(msg);
-        await SendEventAsync("continued", new { threadId = 1 });
-        _debugState?.Resume();
-    }
-
-    private async Task HandleStepInAsync(DapMessage msg)
-    {
-        _debugState?.ConfigureStepIn();
-        await SendResponseAsync(msg);
-        await SendEventAsync("continued", new { threadId = 1 });
-        _debugState?.Resume();
-    }
-
-    private async Task HandleStepOutAsync(DapMessage msg)
-    {
-        if (_interpreter != null)
+        if (string.IsNullOrEmpty(path))
         {
-            _debugState?.ConfigureStepOut(_interpreter.Frames.Count);
+            SendErrorResponse(msg.Seq, msg.Command, "Source path missing");
+            return;
         }
-        await SendResponseAsync(msg);
-        await SendEventAsync("continued", new { threadId = 1 });
-        _debugState?.Resume();
+        string local = ClientPathToLocal(path!);
+        try
+        {
+            if (!File.Exists(local))
+            {
+                SendErrorResponse(msg.Seq, msg.Command, $"Source not found: {local}");
+                return;
+            }
+            SendResponse(msg, new { content = File.ReadAllText(local), mimeType = "text/plain" });
+        }
+        catch (Exception ex)
+        {
+            SendErrorResponse(msg.Seq, msg.Command, ex.Message);
+        }
     }
 
-    private async Task HandlePauseAsync(DapMessage msg)
+    private void HandleResume(DapMessage msg, string kind)
     {
-        _debugState?.RequestPause();
-        await SendResponseAsync(msg);
+        var paused = GetPausedSnapshot();
+        if (paused == null || _debugState == null || _interpreter == null)
+        {
+            SendResponse(msg);
+            return;
+        }
+
+        switch (kind)
+        {
+            case "continue":
+                _debugState.ClearStep();
+                break;
+            case "next":
+                _debugState.ConfigureStepOver(_interpreter.Frames.Count);
+                break;
+            case "stepIn":
+                _debugState.ConfigureStepIn();
+                break;
+            case "stepOut":
+                _debugState.ConfigureStepOut(_interpreter.Frames.Count);
+                break;
+        }
+
+        ClearPausedState();
+        SendResponse(msg);
+        _debugState.Resume();
     }
 
-    private async Task HandleTerminateAsync(DapMessage msg)
+    private void HandlePause(DapMessage msg)
+    {
+        bool canPause = _debugState != null && _interpreter != null
+            && _interpreter.IsExecuting && !_debugState.IsPaused;
+        SendResponse(msg);
+        if (canPause) _debugState!.RequestPause();
+    }
+
+    private void HandleTerminate(DapMessage msg)
     {
         _cts?.Cancel();
-        await SendResponseAsync(msg);
-        await SendEventAsync("terminated", new { reason = "remote" });
+        _debugState?.RequestAbort();
+        SendResponse(msg);
+        if (!_runActive)
+        {
+            ClearPausedState();
+            SendTerminatedOnce(new { reason = "terminated" });
+        }
     }
 
-    private async Task HandleDisconnectAsync(DapMessage msg)
+    private void HandleDisconnect(DapMessage msg)
     {
         DapLog.Write("disconnect requested, shutting down");
         _cts?.Cancel();
+        _debugState?.RequestAbort();
         _exitRequested = true;
-        await SendResponseAsync(msg);
-        await SendEventAsync("terminated");
+        SendResponse(msg);
+        SendTerminatedOnce(new { reason = "disconnected" });
     }
 
     // ── Debug pause event handler ──────────────────────────────────
 
-    private async void OnDebugPause(object? sender, DebugPauseEventArgs e)
+    private void OnDebugPause(object? sender, DebugPauseEventArgs e)
     {
         try
         {
+            List<DebugFrame> frames = new();
+            Value[] statics = Array.Empty<Value>();
+            var interp = _interpreter;
+            var mod = _module;
+            if (interp != null && mod != null)
+            {
+                frames = InterpreterDebugState.BuildFrames(
+                    new List<Frame>(interp.Frames), interp.CurrentPc, mod);
+                if (frames.Count > 0 && e.Line > 0)
+                {
+                    frames[0].Line = e.Line;
+                    frames[0].Column = e.Column;
+                    if (!string.IsNullOrEmpty(e.File)) frames[0].File = e.File;
+                }
+                statics = (Value[])interp.StaticFields.Clone();
+            }
+
+            lock (_stateLock)
+            {
+                _paused = new PausedSnapshot(frames, statics);
+                _variableRefs.Clear();
+            }
+
             string reason = e.Reason switch
             {
                 "breakpoint" => "breakpoint",
                 "step" => "step",
-                "pause" => "pause",
+                "entry" => "entry",
                 _ => "pause"
             };
 
-            var frames = _interpreter != null && _module != null
-                ? InterpreterDebugState.BuildFrames(new List<Frame>(_interpreter.Frames), _interpreter.CurrentPc, _module)
-                : new List<DebugFrame>();
-
-            var file = !string.IsNullOrEmpty(e.File) && File.Exists(e.File) ? e.File : _launchProgram;
-            int threadId = 1;
-            await SendEventAsync("stopped", new
+            SendEvent("stopped", new
             {
                 reason,
-                threadId,
-                text = $"Paused: {reason}",
-                source = !string.IsNullOrEmpty(file) ? new { path = file } : null,
-                line = e.Line > 0 ? (int?)e.Line : null
+                description = $"Paused: {reason}",
+                threadId = 1,
+                allThreadsStopped = true,
+                text = $"Paused: {reason}"
             });
         }
         catch (Exception ex)
         {
-            await SendOutputAsync("stderr", $"debug adapter: {ex.Message}");
+            DapLog.Write($"OnDebugPause failed: {ex}");
         }
     }
 
-    // ── Helpers ────────────────────────────────────────────────────
+    // ── Paused state helpers ───────────────────────────────────────
 
-    /// <summary>Real source name for a slot when the module carries names, else a synthetic fallback.</summary>
+    private PausedSnapshot? GetPausedSnapshot()
+    {
+        lock (_stateLock) return _paused;
+    }
+
+    private void ClearPausedState()
+    {
+        lock (_stateLock)
+        {
+            _paused = null;
+            _variableRefs.Clear();
+        }
+    }
+
+    private int AllocateVarRef(string kind, int frameId, uint handle)
+    {
+        lock (_stateLock)
+        {
+            int r = _nextVarRef++;
+            _variableRefs[r] = new VarRef(kind, frameId, handle);
+            return r;
+        }
+    }
+
+    private sealed class PausedSnapshot
+    {
+        public List<DebugFrame> Frames { get; }
+        public Value[] Statics { get; }
+
+        public PausedSnapshot(List<DebugFrame> frames, Value[] statics)
+        {
+            Frames = frames;
+            Statics = statics;
+        }
+
+        public DebugFrame? FindFrame(int frameId)
+            => Frames.FirstOrDefault(f => f.FrameIndex == (uint)frameId);
+    }
+
+    private readonly record struct VarRef(string Kind, int FrameId, uint Handle);
+
+    private sealed record VariableItem(string Name, string Value, string Type, int VariablesReference);
+
+    // ── Value formatting / expansion ───────────────────────────────
+
+    private VariableItem DescribeValueItem(string name, Value v)
+    {
+        string value;
+        string type;
+        int varRef = 0;
+
+        switch (v.Tag)
+        {
+            case ValueTag.Nil:
+                value = "nil";
+                type = "nil";
+                break;
+            case ValueTag.I4:
+                value = v.I4.ToString(CultureInfo.InvariantCulture);
+                type = "int";
+                break;
+            case ValueTag.I8:
+                value = v.I8.ToString(CultureInfo.InvariantCulture);
+                type = "long";
+                break;
+            case ValueTag.R4:
+                value = v.R4.ToString("G", CultureInfo.InvariantCulture);
+                type = "float";
+                break;
+            case ValueTag.R8:
+                value = v.R8.ToString("G", CultureInfo.InvariantCulture);
+                type = "double";
+                break;
+            case ValueTag.Str:
+            {
+                string? s = _interpreter?.GetStringValue(v.AsStr());
+                value = s != null ? QuoteString(s) : $"\"<invalid string #{v.AsStr()}>\"";
+                type = "string";
+                break;
+            }
+            case ValueTag.Obj:
+            {
+                uint handle = v.AsObj();
+                if (ExecutorState.IsExternal(handle))
+                {
+                    object? obj = _interpreter?.State.GetExternal(handle);
+                    if (obj == null)
+                    {
+                        value = "null";
+                        type = "object";
+                    }
+                    else if (obj is Array arr)
+                    {
+                        type = (arr.GetType().GetElementType()?.Name ?? "object") + "[]";
+                        value = $"{type}[{arr.Length}]";
+                        varRef = AllocateVarRef("object", 0, handle);
+                    }
+                    else
+                    {
+                        type = ClrTypeName(obj);
+                        value = Truncate(FormatClrValue(obj));
+                    }
+                }
+                else
+                {
+                    string typeName = "object";
+                    if (_interpreter != null && _module != null
+                        && _interpreter.State.TryGetObjectType(handle, out int ti)
+                        && ti >= 0 && ti < _module.Types.Count)
+                    {
+                        typeName = _module.Types[ti].DebugName;
+                    }
+                    type = typeName;
+                    value = $"{typeName} #{handle}";
+                    if (_module != null)
+                        varRef = AllocateVarRef("object", 0, handle);
+                }
+                break;
+            }
+            default:
+                value = "?";
+                type = "unknown";
+                break;
+        }
+
+        return new VariableItem(name, value, type, varRef);
+    }
+
+    private VariableItem DescribeClrValueItem(string name, object? obj)
+    {
+        if (obj == null) return new VariableItem(name, "null", "null", 0);
+        return new VariableItem(name, Truncate(FormatClrValue(obj)), ClrTypeName(obj), 0);
+    }
+
+    private static string FormatClrValue(object? obj)
+    {
+        return obj switch
+        {
+            null => "null",
+            string s => QuoteString(s),
+            char c => $"'{c}'",
+            bool b => b ? "true" : "false",
+            IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
+            Array arr => $"{arr.GetType().Name}[{arr.Length}]",
+            _ => obj.ToString() ?? "?"
+        };
+    }
+
+    private static string ClrTypeName(object obj)
+    {
+        return obj switch
+        {
+            string => "string",
+            int => "int",
+            long => "long",
+            float => "float",
+            double => "double",
+            bool => "bool",
+            char => "char",
+            Array arr => (arr.GetType().GetElementType()?.Name ?? "object") + "[]",
+            _ => obj.GetType().Name
+        };
+    }
+
+    private static string QuoteString(string s)
+    {
+        var sb = new StringBuilder(s.Length + 2);
+        sb.Append('"');
+        int limit = Math.Min(s.Length, 2000);
+        for (int i = 0; i < limit; i++)
+        {
+            char c = s[i];
+            switch (c)
+            {
+                case '"': sb.Append("\\\""); break;
+                case '\\': sb.Append("\\\\"); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default: sb.Append(c); break;
+            }
+        }
+        if (s.Length > limit) sb.Append($"... (+{s.Length - limit} chars)");
+        sb.Append('"');
+        return sb.ToString();
+    }
+
+    private static string Truncate(string s, int max = 1000)
+        => s.Length <= max ? s : s[..max] + $"... (+{s.Length - max} chars)";
+
+    // ── Expression evaluation ──────────────────────────────────────
+
     private static string NameOf(string[]? names, int index, string fallbackPrefix) =>
         names != null && index < names.Length && !string.IsNullOrEmpty(names[index])
             ? names[index]!
             : $"{fallbackPrefix}{index}";
 
-    private static bool TryResolveName(Frame frame, string name, out Value value)
+    private static bool TryResolveName(DebugFrame frame, string name, out Value value)
     {
         value = default;
         var func = frame.Func;
@@ -742,41 +1215,263 @@ public class DapServer
         return false;
     }
 
-    private static string FormatValue(Value v)
+    private bool TryResolveStatic(PausedSnapshot paused, string name, out Value value)
     {
-        return v.Tag switch
+        value = default;
+        if (_staticNames == null || paused.Statics.Length == 0) return false;
+        if (_staticSlots == null)
         {
-            ValueTag.Nil => "nil",
-            ValueTag.I4 => v.I4.ToString(),
-            ValueTag.I8 => v.I8.ToString(),
-            ValueTag.R4 => v.R4.ToString("G"),
-            ValueTag.R8 => v.R8.ToString("G"),
-            ValueTag.Str => $"\"{v.AsStr()}\"",
-            ValueTag.Obj => $"Object({v.AsObj()})",
-            _ => "?"
+            var slots = new Dictionary<string, uint>(StringComparer.Ordinal);
+            foreach (var kv in _staticNames)
+                if (kv.Value != null) slots[kv.Value] = kv.Key;
+            _staticSlots = slots;
+        }
+
+        uint slot = 0;
+        bool found = _staticSlots!.TryGetValue(name, out slot);
+        if (!found)
+        {
+            // Allow a short field name when unambiguous.
+            string dotSuffix = "." + name;
+            string colonSuffix = "::" + name;
+            uint onlySlot = 0;
+            int matches = 0;
+            foreach (var kv in _staticSlots)
+            {
+                if (kv.Key == name
+                    || kv.Key.EndsWith(dotSuffix, StringComparison.Ordinal)
+                    || kv.Key.EndsWith(colonSuffix, StringComparison.Ordinal))
+                {
+                    onlySlot = kv.Value;
+                    matches++;
+                }
+            }
+            if (matches == 1)
+            {
+                slot = onlySlot;
+                found = true;
+            }
+        }
+
+        if (!found || slot >= paused.Statics.Length) return false;
+        value = paused.Statics[slot];
+        return true;
+    }
+
+    private bool TryResolveExpression(PausedSnapshot paused, DebugFrame frame, string expression, out Value value)
+    {
+        value = default;
+        if (expression.Length == 0) return false;
+
+        int pos = 0;
+        while (pos < expression.Length && (char.IsLetterOrDigit(expression[pos]) || expression[pos] == '_'))
+            pos++;
+        if (pos == 0) return false;
+
+        string baseName = expression[..pos];
+        bool found = TryResolveName(frame, baseName, out value)
+            || TryResolveStatic(paused, baseName, out value);
+        if (!found && baseName == "this" && frame.Locals.Length > 0)
+        {
+            value = frame.Locals[0];
+            found = true;
+        }
+        if (!found) return false;
+
+        while (pos < expression.Length)
+        {
+            char c = expression[pos];
+            if (c == '.')
+            {
+                pos++;
+                int start = pos;
+                while (pos < expression.Length && (char.IsLetterOrDigit(expression[pos]) || expression[pos] == '_'))
+                    pos++;
+                if (pos == start) return false;
+                string member = expression[start..pos];
+                if (!TryGetMember(value, member, out value)) return false;
+            }
+            else if (c == '[')
+            {
+                pos++;
+                int start = pos;
+                while (pos < expression.Length && expression[pos] != ']') pos++;
+                if (pos >= expression.Length) return false;
+                string idxText = expression[start..pos].Trim();
+                pos++;
+                if (!int.TryParse(idxText, out int idx) || idx < 0) return false;
+                if (!TryGetElement(value, idx, out value)) return false;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private bool TryGetMember(Value receiver, string member, out Value value)
+    {
+        value = default;
+        if (receiver.Tag != ValueTag.Obj || _interpreter == null || _module == null) return false;
+        uint handle = receiver.AsObj();
+        var state = _interpreter.State;
+
+        if (ExecutorState.IsExternal(handle))
+        {
+            object? obj = state.GetExternal(handle);
+            if (obj == null) return false;
+            try
+            {
+                var type = obj.GetType();
+                var prop = type.GetProperty(member, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+                if (prop != null && prop.GetIndexParameters().Length == 0)
+                {
+                    value = _interpreter.MarshalValue(prop.GetValue(obj));
+                    return true;
+                }
+                var field = type.GetField(member, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+                if (field != null)
+                {
+                    value = _interpreter.MarshalValue(field.GetValue(obj));
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+            return false;
+        }
+
+        if (!state.TryGetObjectType(handle, out int ti)
+            || ti < 0 || ti >= _module.Types.Count
+            || !state.TryGetHeapBuffer(handle, out var buf) || buf == null)
+        {
+            return false;
+        }
+
+        var seen = new HashSet<int>();
+        int guard = 0;
+        string dotSuffix = "." + member;
+        string colonSuffix = "::" + member;
+        while (ti >= 0 && ti < _module.Types.Count && seen.Add(ti) && guard++ < 64)
+        {
+            var t = _module.Types[ti];
+            for (uint i = 0; i < t.FieldCount; i++)
+            {
+                uint fieldIdx = t.FieldOffset + i;
+                if (fieldIdx >= (uint)_module.Fields.Count) break;
+                var f = _module.Fields[(int)fieldIdx];
+                if (f.DebugName == member
+                    || f.DebugName.EndsWith(dotSuffix, StringComparison.Ordinal)
+                    || f.DebugName.EndsWith(colonSuffix, StringComparison.Ordinal))
+                {
+                    if (f.Offset + 16 > (uint)buf.Length) return false;
+                    value = MemoryMarshal.Read<Value>(buf.AsSpan((int)f.Offset, 16));
+                    return true;
+                }
+            }
+            ti = t.BaseType;
+        }
+        return false;
+    }
+
+    private bool TryGetElement(Value container, int index, out Value value)
+    {
+        value = default;
+        if (_interpreter == null) return false;
+        var state = _interpreter.State;
+
+        if (container.Tag == ValueTag.Str)
+        {
+            string? s = _interpreter.GetStringValue(container.AsStr());
+            if (s == null || index >= s.Length) return false;
+            value = Value.FromStr(_interpreter.InternString(s[index].ToString()));
+            return true;
+        }
+
+        if (container.Tag != ValueTag.Obj) return false;
+        uint handle = container.AsObj();
+        if (!ExecutorState.IsExternal(handle)) return false;
+        object? obj = state.GetExternal(handle);
+        if (obj is not Array arr || index >= arr.Length) return false;
+        value = _interpreter.MarshalValue(arr.GetValue(index));
+        return true;
+    }
+
+    // ── Protocol / path / number helpers ───────────────────────────
+
+    private int ToInternalLine(int clientLine) => _linesStartAt1 ? clientLine : clientLine + 1;
+    private int ToClientLine(int internalLine) => internalLine <= 0 ? 0 : (_linesStartAt1 ? internalLine : internalLine - 1);
+
+    private int ToInternalColumn(int clientCol) => clientCol <= 0 ? 0 : (_columnsStartAt1 ? clientCol : clientCol + 1);
+    private int ToClientColumn(int internalCol) => internalCol <= 0 ? 0 : (_columnsStartAt1 ? internalCol : internalCol - 1);
+
+    private string ClientPathToLocal(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return "";
+        if (_pathFormat.Equals("uri", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
+        {
+            if (Uri.TryCreate(path, UriKind.Absolute, out var uri) && uri.IsFile)
+                return Path.GetFullPath(uri.LocalPath);
+        }
+        try { return Path.GetFullPath(path); }
+        catch { return path; }
+    }
+
+    private string SourcePathOut(string internalPath)
+    {
+        if (string.IsNullOrEmpty(internalPath)) return "";
+        if (_pathFormat.Equals("uri", StringComparison.OrdinalIgnoreCase))
+        {
+            try { return new Uri(Path.GetFullPath(internalPath)).AbsoluteUri; }
+            catch { return internalPath; }
+        }
+        return internalPath;
+    }
+
+    private static string NormalizePath(string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return "";
+        string p = path.Replace('\\', '/');
+        return OperatingSystem.IsWindows() ? p.ToLowerInvariant() : p;
+    }
+
+    private static string? GetString(JsonElement? args, string name)
+    {
+        if (args is not { ValueKind: JsonValueKind.Object } a) return null;
+        if (!a.TryGetProperty(name, out var prop) || prop.ValueKind != JsonValueKind.String) return null;
+        return prop.GetString();
+    }
+
+    private static int GetInt(JsonElement? args, string name, int fallback = 0)
+    {
+        if (args is not { ValueKind: JsonValueKind.Object } a) return fallback;
+        if (!a.TryGetProperty(name, out var prop)) return fallback;
+        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out int v)) return v;
+        return fallback;
+    }
+
+    private static bool GetBool(JsonElement? args, string name, bool fallback)
+    {
+        if (args is not { ValueKind: JsonValueKind.Object } a) return fallback;
+        if (!a.TryGetProperty(name, out var prop)) return fallback;
+        return prop.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => fallback
         };
     }
 
-    private static string GetTypeName(Value v)
+    private static int GetElementInt(JsonElement obj, string name, int fallback)
     {
-        return v.Tag switch
-        {
-            ValueTag.Nil => "nil",
-            ValueTag.I4 => "int",
-            ValueTag.I8 => "long",
-            ValueTag.R4 => "float",
-            ValueTag.R8 => "double",
-            ValueTag.Str => "string",
-            ValueTag.Obj => "object",
-            _ => "unknown"
-        };
-    }
-
-    private static T? GetArg<T>(JsonElement? args, string name)
-    {
-        if (args == null || !args.Value.TryGetProperty(name, out var prop))
-            return default;
-        return JsonSerializer.Deserialize<T>(prop.GetRawText());
+        if (obj.ValueKind != JsonValueKind.Object) return fallback;
+        if (!obj.TryGetProperty(name, out var prop)) return fallback;
+        if (prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out int v)) return v;
+        return fallback;
     }
 
     // ── Message model ──────────────────────────────────────────────

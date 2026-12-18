@@ -3,6 +3,7 @@ using ObjektRT.Core.Parsing;
 using ObjektRT.Core.Serialization;
 using ObjectRT.Runtime;
 using ObjectRT.Runtime.Reflection;
+using ObjectRT.VM;
 
 // ── Tiny assertion harness (no external test framework) ────────────────────
 var failures = new List<string>();
@@ -271,6 +272,69 @@ if (pinnedObj != null)
 
     pinRt.CollectGC();
     Check(!pinRt.IsObjectAlive(pinnedObj), "unpinned object is reclaimed");
+}
+
+// ── 7. Debug state: file-aware breakpoints, snapping, stepping ─────────────
+
+Console.WriteLine("== 7. Debug state ==");
+
+const string DebugOil = """
+module DebugTest version 1.0.0
+
+class Program {
+    static method Main() -> int32 {
+        // #line 5:9 file "C:\src\a.ct" "var x = 1"
+        ldc.i4 1
+        // #line 6:9 file "C:\src\a.ct" "var y = 2"
+        ldc.i4 2
+        add
+        ret
+    }
+    static method Other() -> int32 {
+        // #line 5:9 file "C:\src\b.ct" "var z = 3"
+        ldc.i4 3
+        ret
+    }
+}
+""";
+
+var debugMod = OilFileReader.ParseString(DebugOil);
+var vmCompiled = VmCompiler.Compile(debugMod);
+Check(!vmCompiled.IsError, "debug test module compiles", vmCompiled.IsError ? vmCompiled.Error?.Message : null);
+if (!vmCompiled.IsError)
+{
+    var vmMod = vmCompiled.Value;
+    var mainFunc = vmMod.Functions.First(f => f.DebugName.EndsWith("Main"));
+    var otherFunc = vmMod.Functions.First(f => f.DebugName.EndsWith("Other"));
+    Check(mainFunc.SourceMap.Count == 2 && mainFunc.SourceMap[0].File == @"C:\src\a.ct",
+        "source map carries source file path");
+    Check(otherFunc.SourceMap.Count == 1 && otherFunc.SourceMap[0].File == @"C:\src\b.ct",
+        "second function carries its own file path");
+
+    var dbg = new InterpreterDebugState();
+    var bpA = new Breakpoint { File = @"C:\src\a.ct", Line = 4 }; // snaps to line 5
+    var bpB = new Breakpoint { File = @"C:\src\b.ct", Line = 5 };
+    dbg.SetBreakpoints(@"C:\src\a.ct", new List<Breakpoint> { bpA });
+    dbg.SetBreakpoints(@"C:\src\b.ct", new List<Breakpoint> { bpB });
+    dbg.ResolveBreakpoints(vmMod);
+
+    Check(bpA.Verified && bpA.ResolvedLine == 5 && bpA.Function == mainFunc,
+        "breakpoint snaps forward and resolves to the matching file's function");
+    Check(bpB.Verified && bpB.Function == otherFunc,
+        "same line number in another file resolves to that file's function");
+    var dbgOnlyB = new InterpreterDebugState();
+    var bpOnlyB = new Breakpoint { File = @"C:\src\b.ct", Line = 5 };
+    dbgOnlyB.SetBreakpoints(@"C:\src\b.ct", new List<Breakpoint> { bpOnlyB });
+    dbgOnlyB.ResolveBreakpoints(vmMod);
+    Check(!dbgOnlyB.IsBreakpointHit(mainFunc, 0, out _, out _),
+        "b.ct breakpoint does not fire in a.ct function at the same offset");
+    Check(dbg.IsBreakpointHit(otherFunc, 0, out var hitFile, out int hitLine) && hitLine == 5 && hitFile.EndsWith("b.ct"),
+        "b.ct breakpoint fires at its own function offset");
+
+    // Stepping: pauses on statement entry even on the same source line.
+    dbg.ConfigureStepIn();
+    Check(dbg.ShouldStepPause(1, isEntry: true, hasSourceMap: true), "step-in pauses at statement entry");
+    Check(!dbg.ShouldStepPause(1, isEntry: false, hasSourceMap: true), "step-in skips mid-statement instructions");
 }
 
 // ── Summary ────────────────────────────────────────────────────────────────

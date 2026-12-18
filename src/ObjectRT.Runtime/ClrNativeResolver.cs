@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Linq;
 using System.Reflection;
 
 namespace ObjectRT.Runtime
@@ -26,6 +27,14 @@ public sealed class ClrNativeResolver : INativeResolver
     private readonly ConcurrentDictionary<string, object> _cache = new(StringComparer.Ordinal);
 
     private static readonly object s_notFoundSentinel = new();
+
+    /// <summary>
+    /// Invokes a Contract lambda handle (<c>uint</c>) from host code. Supplied
+    /// by the owning runtime so a lambda passed to a CLR delegate parameter can
+    /// be adapted into a real <see cref="Delegate"/> that calls back into the
+    /// VM. Null disables delegate adaptation.
+    /// </summary>
+    public Func<object?, object?[], object?>? LambdaInvoker { get; set; }
 
     /// <summary>
     /// When false, <see cref="TryResolve"/> returns null without attempting
@@ -217,6 +226,50 @@ public sealed class ClrNativeResolver : INativeResolver
             return fDel;
         }
 
+        // ── Static field access ────────────────────────────────────
+        // "Type.Property" with no receiver (args.Length == 0 read, or a
+        // single value arg write) maps to a public static property/field.
+        // This is how singleton hops like GameRoot.Instance and other
+        // static-property reads on ClrImport facade types dispatch: the
+        // compiler emits them as zero-arg native calls because ClrImport
+        // types carry no field records for ldsfld to resolve against.
+        PropertyInfo? staticProp = null;
+        FieldInfo? staticField = null;
+        try
+        {
+            var p = clrType.GetProperty(methodName, BindingFlags.Public | BindingFlags.Static);
+            if (p != null && p.GetIndexParameters().Length == 0) staticProp = p;
+        }
+        catch (AmbiguousMatchException) { }
+        try { staticField = clrType.GetField(methodName, BindingFlags.Public | BindingFlags.Static); }
+        catch (AmbiguousMatchException) { }
+
+        if (staticProp != null || staticField != null)
+        {
+            var spTarget = staticProp;
+            var sfTarget = staticField;
+            Delegate sfDel = new Func<object?[], object?>(a =>
+            {
+                if (spTarget != null)
+                {
+                    if (a.Length >= 1 && spTarget.CanWrite)
+                    {
+                        spTarget.SetValue(null, CoerceTo(spTarget.PropertyType, a[0]));
+                        return null;
+                    }
+                    return spTarget.GetValue(null);
+                }
+                if (a.Length >= 1)
+                {
+                    sfTarget!.SetValue(null, CoerceTo(sfTarget.FieldType, a[0]));
+                    return null;
+                }
+                return sfTarget!.GetValue(null);
+            });
+            _cache.TryAdd(cacheKey, sfDel);
+            return sfDel;
+        }
+
         // Find matching public static method by name, then rank overloads by
         // how well their parameter types match the actual argument values
         // (exact type wins, then VM-coercible, then assignable). Falls back
@@ -311,9 +364,13 @@ public sealed class ClrNativeResolver : INativeResolver
                 if (target == vt) score += 3;
                 else if (target == typeof(bool) && v is int) score += 2;            // VM bools arrive as I4
                 else if (target == typeof(int) && v is bool) score += 2;
+                else if (typeof(Delegate).IsAssignableFrom(target) && v is uint) score += 2; // Contract lambda handle → CLR delegate
                 else if (target == typeof(double) && (v is int or float or long)) score += 2; // numeric widening
                 else if (target == typeof(float) && v is int) score += 2;
+                else if (target == typeof(float) && v is double) score += 2;       // Contract numeric literals arrive as f64
                 else if (target == typeof(long) && v is int) score += 2;
+                else if (v is int && Array.IndexOf(NarrowIntegralTypes, target) >= 0) score += 2; // narrow integral (byte/short/uint/...)
+                else if (target.IsEnum && (v is int or long)) score += 2; // Contract enum values arrive as integers
                 else if (target.IsAssignableFrom(vt)) score += 1;
                 else compatible = false;
             }
@@ -361,7 +418,10 @@ public sealed class ClrNativeResolver : INativeResolver
                 if (target == vt) score += 3;
                 else if (target == typeof(double) && (v is int or float or long)) score += 2;
                 else if (target == typeof(float) && v is int) score += 2;
+                else if (target == typeof(float) && v is double) score += 2;       // Contract numeric literals arrive as f64
                 else if (target == typeof(long) && v is int) score += 2;
+                else if (v is int && Array.IndexOf(NarrowIntegralTypes, target) >= 0) score += 2; // narrow integral (byte/short/uint/...)
+                else if (target.IsEnum && (v is int or long)) score += 2; // Contract enum values arrive as integers
                 else if (target.IsAssignableFrom(vt)) score += 1;
                 else compatible = false;
             }
@@ -381,7 +441,7 @@ public sealed class ClrNativeResolver : INativeResolver
     /// If fewer args are supplied than parameters, pads the returned array with
     /// CLR default values so that MethodInfo.Invoke accepts optional parameters.
     /// </summary>
-    private static object?[] CoerceArgs(ParameterInfo[] parameters, object?[] args)
+    private object?[] CoerceArgs(ParameterInfo[] parameters, object?[] args)
     {
         if (args.Length < parameters.Length)
         {
@@ -406,10 +466,15 @@ public sealed class ClrNativeResolver : INativeResolver
     }
 
     /// <summary>Coerces a single value to a target CLR type (numeric widening, bool, string, arrays).</summary>
-    private static object? CoerceTo(Type target, object? v)
+    private object? CoerceTo(Type target, object? v)
     {
         if (v == null) return null;
         if (target.IsInstanceOfType(v)) return v;
+        if (typeof(Delegate).IsAssignableFrom(target) && LambdaInvoker != null && v is uint lambdaHandle)
+        {
+            var adapted = BuildLambdaDelegate(target, lambdaHandle, LambdaInvoker);
+            if (adapted != null) return adapted;
+        }
         if (target.IsEnum) return Enum.ToObject(target, Convert.ToInt64(v));
         if (target == typeof(bool) && v is int i0) return i0 != 0;
         if (target == typeof(int) && v is bool b0) return b0 ? 1 : 0;
@@ -426,7 +491,79 @@ public sealed class ClrNativeResolver : INativeResolver
         return v;
     }
 
-    private static Delegate? CreateInvokeDelegate(MethodInfo method, string qualifiedName)
+    /// <summary>
+    /// Wraps a Contract lambda handle in a CLR delegate of <paramref name="delegateType"/>
+    /// so host APIs that take <c>Action&lt;T&gt;</c>/<c>Func&lt;...&gt;</c> can be called from
+    /// Contract with a plain <c>fun</c> value.
+    /// </summary>
+    private static Delegate? BuildLambdaDelegate(Type delegateType, uint handle, Func<object?, object?[], object?> invoker)
+    {
+        try
+        {
+            var invoke = delegateType.GetMethod("Invoke");
+            if (invoke == null) return null;
+
+            var parameters = invoke.GetParameters();
+            var argsParam = System.Linq.Expressions.Expression.Parameter(typeof(object[]), "args");
+            var argElements = new System.Linq.Expressions.Expression[parameters.Length];
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                argElements[i] = System.Linq.Expressions.Expression.Convert(
+                    System.Linq.Expressions.Expression.ArrayIndex(argsParam, System.Linq.Expressions.Expression.Constant(i)),
+                    typeof(object));
+            }
+
+            var invokeMethod = typeof(Func<object?, object?[], object?>).GetMethod("Invoke")!;
+            var call = System.Linq.Expressions.Expression.Call(
+                System.Linq.Expressions.Expression.Constant(invoker),
+                invokeMethod,
+                System.Linq.Expressions.Expression.Constant(handle, typeof(object)),
+                System.Linq.Expressions.Expression.NewArrayInit(typeof(object), argElements));
+
+            System.Linq.Expressions.Expression body;
+            if (invoke.ReturnType == typeof(void))
+            {
+                body = System.Linq.Expressions.Expression.Block(call, System.Linq.Expressions.Expression.Empty());
+            }
+            else
+            {
+                body = System.Linq.Expressions.Expression.Convert(call, invoke.ReturnType);
+            }
+
+            // Bind the outer args array to the delegate's own parameters.
+            var lambdaParams = new System.Linq.Expressions.ParameterExpression[parameters.Length];
+            var bodyWithArgs = body;
+            if (parameters.Length == 0)
+            {
+                bodyWithArgs = System.Linq.Expressions.Expression.Block(
+                    new[] { argsParam },
+                    System.Linq.Expressions.Expression.Assign(
+                        argsParam, System.Linq.Expressions.Expression.NewArrayInit(typeof(object))),
+                    body);
+            }
+            else
+            {
+                for (int i = 0; i < parameters.Length; i++)
+                    lambdaParams[i] = System.Linq.Expressions.Expression.Parameter(parameters[i].ParameterType, parameters[i].Name ?? "arg" + i);
+                bodyWithArgs = System.Linq.Expressions.Expression.Block(
+                    new[] { argsParam },
+                    System.Linq.Expressions.Expression.Assign(
+                        argsParam,
+                        System.Linq.Expressions.Expression.NewArrayInit(
+                            typeof(object),
+                            lambdaParams.Select(p => (System.Linq.Expressions.Expression)System.Linq.Expressions.Expression.Convert(p, typeof(object))))),
+                    body);
+            }
+
+            return System.Linq.Expressions.Expression.Lambda(delegateType, bodyWithArgs, lambdaParams).Compile();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private Delegate? CreateInvokeDelegate(MethodInfo method, string qualifiedName)
     {
         var parameters = method.GetParameters();
         // Wrap MethodInfo.Invoke in a lambda so any caller can invoke it

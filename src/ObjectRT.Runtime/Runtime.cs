@@ -802,19 +802,27 @@ public sealed class Runtime : IHostedRuntime
                 if (!string.Equals(attrName, "ClrImport", StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                // Look for @Path= named arg in the encoded arguments
-                foreach (var argIdx in attr.ArgIndices)
+                // Look for @Path= named arg in the encoded arguments. Named
+                // args arrive either single-encoded ("@Path=x.dll") or
+                // tokenized ("@Path", "=", "x.dll") — handle both.
+                var argList = attr.ArgIndices.Select(idx => module.Resolve(idx)).ToList();
+                for (int ai = 0; ai < argList.Count; ai++)
                 {
-                    var arg = module.Resolve(argIdx);
+                    var arg = argList[ai];
+                    string? dllPath = null;
                     if (arg.StartsWith("@Path=", StringComparison.Ordinal))
-                    {
-                        var dllPath = arg["@Path=".Length..];
-                        // Strip quotes if present
-                        if (dllPath.Length >= 2 && dllPath[0] == '"' && dllPath[^1] == '"')
-                            dllPath = dllPath[1..^1];
-                        var typeName = module.Resolve(type.NameIndex);
-                        LoadAssemblyImport(typeName, dllPath);
-                    }
+                        dllPath = arg["@Path=".Length..];
+                    else if (arg.Equals("@Path", StringComparison.OrdinalIgnoreCase)
+                             && ai + 2 < argList.Count
+                             && argList[ai + 1] == "=")
+                        dllPath = argList[ai + 2];
+
+                    if (dllPath == null) continue;
+                    // Strip quotes if present
+                    if (dllPath.Length >= 2 && dllPath[0] == '"' && dllPath[^1] == '"')
+                        dllPath = dllPath[1..^1];
+                    var typeName = module.Resolve(type.NameIndex);
+                    LoadAssemblyImport(typeName, dllPath);
                 }
             }
         }
@@ -1017,6 +1025,16 @@ public sealed class Runtime : IHostedRuntime
 
     private object? CallMethodInternal(string qualifiedName, object?[] args)
     {
+        // ── 0. Loaded-module methods win over the native chain ─────
+        // Entry-point calls ("Program.Main") must run the loaded module's
+        // method even when a registered CLR type shares the type name.
+        // Linked-assembly registration registers types by short name, so a
+        // host assembly's own Program class would otherwise hijack the
+        // call and silently run the wrong Main. VM bytecode dispatch is
+        // unaffected (it resolves module calls through the FunctionMap).
+        if (_compiled != null && _compiled.ResolveFunction(qualifiedName) != uint.MaxValue)
+            return CallMethodViaVm(qualifiedName, args);
+
         // ── 1. Explicit natives + pluggable resolver chain ─────────
         var native = TryResolveNative(qualifiedName, args, out var resolved);
         if (resolved)
