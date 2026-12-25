@@ -47,6 +47,10 @@ public class DapServer
     private string? _pendingLaunchProgram;
     private bool _programStarted;
     private bool _runActive;
+    private bool _suppressRunEndEvents;
+    private bool _launchStopOnEntry;
+    private bool _breakOnUncaughtExceptions;
+    private bool _breakOnAllExceptions;
     private int _terminatedSent;
     private Dictionary<uint, string>? _staticNames;
     private Dictionary<string, uint>? _staticSlots;
@@ -261,7 +265,7 @@ public class DapServer
             case "initialize": HandleInitialize(msg); break;
             case "launch": await HandleLaunchAsync(msg, ct); break;
             case "setBreakpoints": HandleSetBreakpoints(msg); break;
-            case "setExceptionBreakpoints": SendResponse(msg, new { breakpoints = Array.Empty<object>() }); break;
+            case "setExceptionBreakpoints": HandleSetExceptionBreakpoints(msg); break;
             case "configurationDone": HandleConfigurationDone(msg); break;
             case "cancel": SendResponse(msg); break;
             case "threads": HandleThreads(msg); break;
@@ -269,7 +273,9 @@ public class DapServer
             case "scopes": HandleScopes(msg); break;
             case "variables": HandleVariables(msg); break;
             case "evaluate": HandleEvaluate(msg); break;
+            case "exceptionInfo": HandleExceptionInfo(msg); break;
             case "source": HandleSource(msg); break;
+            case "restart": await HandleRestartAsync(msg, ct); break;
             case "continue": HandleResume(msg, "continue"); break;
             case "next": HandleResume(msg, "next"); break;
             case "stepIn": HandleResume(msg, "stepIn"); break;
@@ -300,12 +306,24 @@ public class DapServer
             supportsSteppingGranularity = false,
             supportsEvaluateForHovers = true,
             supportsTerminateRequest = true,
+            supportsRestartRequest = true,
+            supportsExceptionInfoRequest = true,
             supportsCancelRequest = false,
             supportsSourceRequest = true,
             supportsModulesRequest = false,
             supportsDataBreakpoints = false,
             supportsInstructionBreakpoints = false,
-            exceptionBreakpointFilters = Array.Empty<object>()
+            exceptionBreakpointFilters = new[]
+            {
+                new Dictionary<string, object>
+                {
+                    ["filter"] = "uncaught", ["label"] = "Uncaught Exceptions", ["default"] = true
+                },
+                new Dictionary<string, object>
+                {
+                    ["filter"] = "all", ["label"] = "All Exceptions", ["default"] = false
+                }
+            }
         });
     }
 
@@ -314,6 +332,7 @@ public class DapServer
         var args = msg.Arguments;
         string? program = GetString(args, "program");
         string? cwd = GetString(args, "cwd");
+        bool stopOnEntry = GetBool(args, "stopOnEntry", false);
 
         if (program == null)
         {
@@ -352,9 +371,14 @@ public class DapServer
         _staticSlots = null;
         ClearPausedState();
 
+        _launchStopOnEntry = stopOnEntry;
+        _suppressRunEndEvents = false;
         _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _debugState = new InterpreterDebugState();
         _debugState.OnPause += OnDebugPause;
+        _debugState.BreakOnUncaughtExceptions = _breakOnUncaughtExceptions;
+        _debugState.BreakOnAllExceptions = _breakOnAllExceptions;
+        if (_launchStopOnEntry) _debugState.RequestEntryStop("entry");
         foreach (var kv in _breakpointsByFile)
             _debugState.SetBreakpoints(kv.Key, kv.Value);
 
@@ -364,6 +388,145 @@ public class DapServer
 
         SendResponse(msg);
         SendEvent("initialized");
+    }
+
+    private void HandleSetExceptionBreakpoints(DapMessage msg)
+    {
+        var filters = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (msg.Arguments is { ValueKind: JsonValueKind.Object } args
+            && args.TryGetProperty("filters", out var filterArray)
+            && filterArray.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var f in filterArray.EnumerateArray())
+                if (f.ValueKind == JsonValueKind.String && f.GetString() is string s)
+                    filters.Add(s);
+        }
+
+        _breakOnUncaughtExceptions = filters.Contains("uncaught");
+        _breakOnAllExceptions = filters.Contains("all");
+        if (_debugState != null)
+        {
+            _debugState.BreakOnUncaughtExceptions = _breakOnUncaughtExceptions;
+            _debugState.BreakOnAllExceptions = _breakOnAllExceptions;
+        }
+
+        var breakpoints = filters
+            .Select(f => new { verified = f is "uncaught" or "all" })
+            .ToList();
+        SendResponse(msg, new { breakpoints });
+    }
+
+    private async Task HandleRestartAsync(DapMessage msg, CancellationToken ct)
+    {
+        JsonElement? launchArgs = null;
+        if (msg.Arguments is { ValueKind: JsonValueKind.Object } outer)
+        {
+            if (outer.TryGetProperty("arguments", out var inner) && inner.ValueKind == JsonValueKind.Object)
+                launchArgs = inner;
+            else if (outer.TryGetProperty("program", out _))
+                launchArgs = outer;
+        }
+
+        string? program = GetString(launchArgs, "program") ?? _launchProgram;
+        if (string.IsNullOrEmpty(program))
+        {
+            SendErrorResponse(msg.Seq, msg.Command, "No program to restart");
+            return;
+        }
+        string? cwd = GetString(launchArgs, "cwd");
+        if (!string.IsNullOrEmpty(cwd))
+        {
+            if (!Directory.Exists(cwd))
+            {
+                SendErrorResponse(msg.Seq, msg.Command, $"Working directory not found: {cwd}");
+                return;
+            }
+            Directory.SetCurrentDirectory(cwd);
+        }
+        program = ClientPathToLocal(program);
+        if (!File.Exists(program))
+        {
+            SendErrorResponse(msg.Seq, msg.Command, $"Program not found: {program}");
+            return;
+        }
+        bool stopOnEntry = launchArgs.HasValue
+            ? GetBool(launchArgs, "stopOnEntry", _launchStopOnEntry)
+            : _launchStopOnEntry;
+
+        // Stop the current guest without emitting terminated/exited: a restart
+        // replaces the run rather than ending the session.
+        _suppressRunEndEvents = true;
+        _cts?.Cancel();
+        _debugState?.RequestAbort();
+        var oldTask = _runTask;
+        if (oldTask != null)
+        {
+            try { await Task.WhenAny(oldTask, Task.Delay(10000)); }
+            catch { /* observe */ }
+        }
+
+        _suppressRunEndEvents = false;
+        _pendingLaunchProgram = null;
+        _programStarted = false;
+        _runActive = false;
+        _runTask = null;
+        _module = null;
+        _interpreter = null;
+        _staticNames = null;
+        _staticSlots = null;
+        ClearPausedState();
+        try { _cts?.Dispose(); } catch { }
+        _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        _launchProgram = program;
+        _launchStopOnEntry = stopOnEntry;
+        _debugState = new InterpreterDebugState();
+        _debugState.OnPause += OnDebugPause;
+        _debugState.BreakOnUncaughtExceptions = _breakOnUncaughtExceptions;
+        _debugState.BreakOnAllExceptions = _breakOnAllExceptions;
+        _debugState.RequestEntryStop("restart");
+        foreach (var kv in _breakpointsByFile)
+            _debugState.SetBreakpoints(kv.Key, kv.Value);
+
+        Interlocked.Exchange(ref _terminatedSent, 0);
+        SendResponse(msg);
+
+        _programStarted = true;
+        _runActive = true;
+        _runTask = RunProgramOnDedicatedStackAsync(program);
+        _ = _runTask.ContinueWith(
+            t => DapLog.Write($"restart run task faulted: {t.Exception}"),
+            TaskContinuationOptions.OnlyOnFaulted);
+    }
+
+    private void HandleExceptionInfo(DapMessage msg)
+    {
+        var paused = GetPausedSnapshot();
+        if (paused == null || paused.PauseReason != "exception" || paused.ExceptionMessage == null)
+        {
+            SendErrorResponse(msg.Seq, msg.Command, "Not stopped on an exception");
+            return;
+        }
+        string type = paused.ExceptionType ?? "Exception";
+        string message = paused.ExceptionMessage;
+        string stack = string.Join("\n", paused.Frames.Select(f =>
+        {
+            string fname = string.IsNullOrEmpty(f.File) ? "<unknown>" : Path.GetFileName(f.File);
+            return $"{f.Name} at {fname}:{f.Line}";
+        }));
+        SendResponse(msg, new
+        {
+            exceptionId = type,
+            description = message,
+            breakMode = paused.ExceptionBreakMode ?? "always",
+            details = new
+            {
+                message,
+                typeName = type,
+                fullTypeName = type,
+                stackTrace = stack
+            }
+        });
     }
 
     private void HandleConfigurationDone(DapMessage msg)
@@ -460,21 +623,30 @@ public class DapServer
         finally
         {
             _runActive = false;
-            ClearPausedState();
-            if (aborted)
+            if (_suppressRunEndEvents)
             {
-                SendTerminatedOnce(new { reason = "terminated" });
+                // A restart superseded this run; the restart handler resets
+                // state and starts the replacement run.
+                ClearPausedState();
             }
             else
             {
-                SendMessage(() => new
+                ClearPausedState();
+                if (aborted)
                 {
-                    seq = Interlocked.Increment(ref _seq),
-                    type = "event",
-                    @event = "exited",
-                    body = new { exitCode = error ? 1 : 0 }
-                });
-                SendTerminatedOnce(new { reason = error ? "error" : "normal", text = errorText });
+                    SendTerminatedOnce(new { reason = "terminated" });
+                }
+                else
+                {
+                    SendMessage(() => new
+                    {
+                        seq = Interlocked.Increment(ref _seq),
+                        type = "event",
+                        @event = "exited",
+                        body = new { exitCode = error ? 1 : 0 }
+                    });
+                    SendTerminatedOnce(new { reason = error ? "error" : "normal", text = errorText });
+                }
             }
         }
     }
@@ -960,7 +1132,9 @@ public class DapServer
 
             lock (_stateLock)
             {
-                _paused = new PausedSnapshot(frames, statics);
+                _paused = new PausedSnapshot(
+                    frames, statics, e.Reason,
+                    e.ExceptionMessage, e.ExceptionType, e.ExceptionBreakMode);
                 _variableRefs.Clear();
             }
 
@@ -969,16 +1143,21 @@ public class DapServer
                 "breakpoint" => "breakpoint",
                 "step" => "step",
                 "entry" => "entry",
+                "restart" => "restart",
+                "exception" => "exception",
                 _ => "pause"
             };
+            string description = reason == "exception"
+                ? (e.ExceptionMessage ?? "Exception")
+                : $"Paused: {reason}";
 
             SendEvent("stopped", new
             {
                 reason,
-                description = $"Paused: {reason}",
+                description,
                 threadId = 1,
                 allThreadsStopped = true,
-                text = $"Paused: {reason}"
+                text = description
             });
         }
         catch (Exception ex)
@@ -1017,11 +1196,22 @@ public class DapServer
     {
         public List<DebugFrame> Frames { get; }
         public Value[] Statics { get; }
+        public string PauseReason { get; }
+        public string? ExceptionMessage { get; }
+        public string? ExceptionType { get; }
+        public string? ExceptionBreakMode { get; }
 
-        public PausedSnapshot(List<DebugFrame> frames, Value[] statics)
+        public PausedSnapshot(
+            List<DebugFrame> frames, Value[] statics,
+            string pauseReason = "", string? exceptionMessage = null,
+            string? exceptionType = null, string? exceptionBreakMode = null)
         {
             Frames = frames;
             Statics = statics;
+            PauseReason = pauseReason;
+            ExceptionMessage = exceptionMessage;
+            ExceptionType = exceptionType;
+            ExceptionBreakMode = exceptionBreakMode;
         }
 
         public DebugFrame? FindFrame(int frameId)

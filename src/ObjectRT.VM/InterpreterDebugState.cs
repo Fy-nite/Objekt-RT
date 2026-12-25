@@ -34,6 +34,8 @@ public class Breakpoint
     public string? FunctionName { get; set; }
     /// <summary>Resolved function (reference identity; debug names are not unique).</summary>
     public CompiledFunction? Function { get; set; }
+    /// <summary>Resolved embedded block path ("" for the function's main code).</summary>
+    public string BlockPath { get; set; } = "";
     /// <summary>Human-readable explanation (e.g. why the breakpoint is unverified or where it moved).</summary>
     public string? Message { get; set; }
 }
@@ -43,12 +45,17 @@ public class Breakpoint
 /// </summary>
 public class DebugPauseEventArgs : EventArgs
 {
-    public string Reason { get; set; } = "";         // "breakpoint", "step", "pause", "entry"
+    public string Reason { get; set; } = "";         // "breakpoint", "step", "pause", "entry", "exception", "restart"
     public string File { get; set; } = "";
     public int Line { get; set; }
     public int Column { get; set; }
     public uint Pc { get; set; }
     public List<DebugFrame> Frames { get; set; } = new();
+    /// <summary>Set for reason "exception": message and value type.</summary>
+    public string? ExceptionMessage { get; set; }
+    public string? ExceptionType { get; set; }
+    /// <summary>DAP exception break mode: "always" or "unhandled".</summary>
+    public string? ExceptionBreakMode { get; set; }
 }
 
 /// <summary>
@@ -80,8 +87,8 @@ public class InterpreterDebugState
     /// <summary>Breakpoints by normalized file path.</summary>
     private readonly Dictionary<string, List<Breakpoint>> _breakpoints = new();
 
-    /// <summary>Resolved breakpoint hits: function → bytecode offset → breakpoint.</summary>
-    private readonly Dictionary<CompiledFunction, Dictionary<uint, Breakpoint>> _resolvedHits = new();
+    /// <summary>Resolved breakpoint hits: (function, block path) → bytecode offset → breakpoint.</summary>
+    private readonly Dictionary<(CompiledFunction Func, string BlockPath), Dictionary<uint, Breakpoint>> _resolvedHits = new();
 
     private volatile bool _hasResolvedHits;
 
@@ -107,20 +114,24 @@ public class InterpreterDebugState
     /// Checks whether the current PC hits a breakpoint.
     /// Must be called from the interpreter thread.
     /// </summary>
-    public bool IsBreakpointHit(CompiledFunction func, uint pc, out string file, out int line)
+    public bool IsBreakpointHit(CompiledFunction func, string blockPath, uint pc, out string file, out int line)
     {
         file = "";
         line = 0;
         if (!_hasResolvedHits) return false;
         lock (_lock)
         {
-            if (!_resolvedHits.TryGetValue(func, out var byOffset)) return false;
+            if (!_resolvedHits.TryGetValue((func, blockPath ?? ""), out var byOffset)) return false;
             if (!byOffset.TryGetValue(pc, out var bp)) return false;
             file = bp.File;
             line = bp.ResolvedLine > 0 ? bp.ResolvedLine : bp.Line;
             return true;
         }
     }
+
+    /// <summary>Convenience overload for main-function code (no embedded block).</summary>
+    public bool IsBreakpointHit(CompiledFunction func, uint pc, out string file, out int line)
+        => IsBreakpointHit(func, "", pc, out file, out line);
 
     /// <summary>
     /// Resolves breakpoints against source maps. Called by the DAP server after
@@ -155,6 +166,7 @@ public class InterpreterDebugState
                     if (bp.Line <= 0) continue;
 
                     CompiledFunction? bestFunc = null;
+                    string bestBlockPath = "";
                     SourceMapEntry? bestEntry = null;
                     int bestDelta = int.MaxValue;
                     int bestFuncIndex = int.MaxValue;
@@ -162,30 +174,41 @@ public class InterpreterDebugState
                     for (int fi = 0; fi < mod.Functions.Count; fi++)
                     {
                         var func = mod.Functions[fi];
-                        if (func.SourceMap == null) continue;
-                        foreach (var entry in func.SourceMap)
+                        void ConsiderMap(string blockPath, List<SourceMapEntry>? map)
                         {
-                            if (entry.Line < bp.Line || entry.Line <= 0) continue;
-                            if (!string.IsNullOrEmpty(entry.File))
+                            if (map == null) return;
+                            foreach (var entry in map)
                             {
-                                if (!PathEquals(entry.File, bpFile)) continue;
-                            }
-                            else if (moduleHasFileInfo)
-                            {
-                                // Module carries file paths elsewhere; an entry
-                                // without one belongs to an unknown file.
-                                continue;
-                            }
+                                if (entry.Line < bp.Line || entry.Line <= 0) continue;
+                                if (!string.IsNullOrEmpty(entry.File))
+                                {
+                                    if (!PathEquals(entry.File, bpFile)) continue;
+                                }
+                                else if (moduleHasFileInfo)
+                                {
+                                    // Module carries file paths elsewhere; an entry
+                                    // without one belongs to an unknown file.
+                                    continue;
+                                }
 
-                            int delta = entry.Line - bp.Line;
-                            if (delta < bestDelta
-                                || (delta == bestDelta && fi < bestFuncIndex))
-                            {
-                                bestDelta = delta;
-                                bestFunc = func;
-                                bestEntry = entry;
-                                bestFuncIndex = fi;
+                                int delta = entry.Line - bp.Line;
+                                if (delta < bestDelta
+                                    || (delta == bestDelta && fi < bestFuncIndex))
+                                {
+                                    bestDelta = delta;
+                                    bestFunc = func;
+                                    bestBlockPath = blockPath;
+                                    bestEntry = entry;
+                                    bestFuncIndex = fi;
+                                }
                             }
+                        }
+
+                        ConsiderMap("", func.SourceMap);
+                        if (func.EmbeddedSourceMaps != null)
+                        {
+                            foreach (var (blockPath, map) in func.EmbeddedSourceMaps)
+                                ConsiderMap(blockPath, map);
                         }
                     }
 
@@ -194,6 +217,7 @@ public class InterpreterDebugState
                         var entry = bestEntry;
                         bp.Verified = true;
                         bp.Function = bestFunc;
+                        bp.BlockPath = bestBlockPath;
                         bp.FunctionName = bestFunc.DebugName;
                         bp.BytecodeOffset = entry.Offset;
                         bp.ResolvedLine = entry.Line;
@@ -201,10 +225,11 @@ public class InterpreterDebugState
                             ? $"Breakpoint moved to line {entry.Line}"
                             : null;
 
-                        if (!_resolvedHits.TryGetValue(bestFunc, out var byOffset))
+                        var key = (bestFunc, bestBlockPath);
+                        if (!_resolvedHits.TryGetValue(key, out var byOffset))
                         {
                             byOffset = new Dictionary<uint, Breakpoint>();
-                            _resolvedHits[bestFunc] = byOffset;
+                            _resolvedHits[key] = byOffset;
                         }
                         byOffset.TryAdd(entry.Offset, bp);
                     }
@@ -228,6 +253,7 @@ public class InterpreterDebugState
         bp.BytecodeOffset = null;
         bp.FunctionName = null;
         bp.Function = null;
+        bp.BlockPath = "";
         bp.Message = null;
     }
 
@@ -322,6 +348,39 @@ public class InterpreterDebugState
     private readonly ManualResetEventSlim _resumeEvent = new(true); // starts signaled (not paused)
     private volatile bool _pauseRequested;
     private volatile bool _abortRequested;
+    private volatile bool _breakOnUncaughtExceptions;
+    private volatile bool _breakOnAllExceptions;
+    private volatile bool _entryStopRequested;
+    private string _entryStopReason = "entry";
+    private CompiledFunction? _lastExceptionFunc;
+    private uint _lastExceptionPc;
+    private bool _lastExceptionPaused;
+
+    /// <summary>Pause on uncaught throw / runtime faults (DAP "uncaught" filter).</summary>
+    public bool BreakOnUncaughtExceptions
+    {
+        get => _breakOnUncaughtExceptions;
+        set => _breakOnUncaughtExceptions = value;
+    }
+
+    /// <summary>Pause on every throw, caught or not (DAP "all" filter).</summary>
+    public bool BreakOnAllExceptions
+    {
+        get => _breakOnAllExceptions;
+        set => _breakOnAllExceptions = value;
+    }
+
+    /// <summary>Pause before the first instruction executes (DAP stopOnEntry / restart).</summary>
+    public void RequestEntryStop(string reason = "entry")
+    {
+        _entryStopReason = string.IsNullOrEmpty(reason) ? "entry" : reason;
+        _entryStopRequested = true;
+    }
+
+    /// <summary>True when an exception pause just happened at this function+pc
+    /// (so the same throw does not pause twice when its error unwinds).</summary>
+    public bool WasJustPausedAtException(CompiledFunction? func, uint pc)
+        => _lastExceptionPaused && ReferenceEquals(_lastExceptionFunc, func) && _lastExceptionPc == pc;
 
     /// <summary>Source line of the most recent pause.</summary>
     public int LastPausedLine { get; private set; }
@@ -362,9 +421,9 @@ public class InterpreterDebugState
     /// <param name="pc">Bytecode offset of the instruction about to execute.</param>
     /// <param name="frameDepth">Current call-stack depth.</param>
     /// <param name="mod">The module being executed.</param>
-    /// <param name="hasSourceMap">False while executing an embedded try/catch/finally block (its pc is not in the function's source map).</param>
+    /// <param name="blockPath">Current embedded block path ("" for the function's main code).</param>
     /// <returns>True if execution stopped at a pause point, false to continue.</returns>
-    public bool CheckPause(CompiledFunction func, uint pc, int frameDepth, CompiledModule mod, bool hasSourceMap = true)
+    public bool CheckPause(CompiledFunction func, uint pc, int frameDepth, CompiledModule mod, string blockPath = "")
     {
         if (_abortRequested) return false;
 
@@ -374,20 +433,33 @@ public class InterpreterDebugState
 
         // Fast path: no breakpoints, no stepping, no pause request — do not
         // touch source maps or take locks on the instruction hot path.
-        if (!_pauseRequested && step == StepMode.None && !anyHits)
+        if (!_pauseRequested && !_entryStopRequested && step == StepMode.None && !anyHits)
             return false;
 
+        var map = GetSourceMap(func, blockPath);
+        bool hasSourceMap = map != null && map.Count > 0;
         string file = "";
         int line = 0;
         int column = 0;
         bool isEntry = false;
-        if (hasSourceMap && func.SourceMap != null && func.SourceMap.Count > 0)
+        if (hasSourceMap)
         {
-            ResolveLocation(func, pc, out line, out column, out file, out isEntry);
+            var entry = ResolveLocation(map, pc, out isEntry);
+            if (entry != null)
+            {
+                line = entry.Line;
+                column = entry.Column;
+                file = entry.File ?? "";
+            }
         }
-        else
+
+        // Entry stop (launch stopOnEntry or restart) wins over other stops at
+        // the first instruction.
+        if (_entryStopRequested)
         {
-            hasSourceMap = false;
+            _entryStopRequested = false;
+            ClearStep();
+            return PauseAt(_entryStopReason, file, line, column, pc, func);
         }
 
         // Manual pause request (Pause button / Ctrl+C).
@@ -395,28 +467,37 @@ public class InterpreterDebugState
         {
             _pauseRequested = false;
             ClearStep();
-            return PauseAt("pause", file, line, column, pc, func, "pause");
+            return PauseAt("pause", file, line, column, pc, func);
         }
 
-        if (hasSourceMap && IsBreakpointHit(func, pc, out var bpFile, out int bpLine))
+        if (hasSourceMap && IsBreakpointHit(func, blockPath ?? "", pc, out var bpFile, out int bpLine))
         {
-            return PauseAt("breakpoint", bpFile, bpLine, column, pc, func, "breakpoint");
+            return PauseAt("breakpoint", bpFile, bpLine, column, pc, func);
         }
 
         if (step != StepMode.None && ShouldStepPause(frameDepth, isEntry, hasSourceMap))
         {
             ClearStep();
-            return PauseAt("step", file, line, column, pc, func, "step");
+            return PauseAt("step", file, line, column, pc, func);
         }
 
         return false;
     }
 
-    private bool PauseAt(string reason, string file, int line, int column, uint pc, CompiledFunction func, string _)
+    private static List<SourceMapEntry>? GetSourceMap(CompiledFunction func, string? blockPath)
+    {
+        if (string.IsNullOrEmpty(blockPath))
+            return func.SourceMap;
+        if (func.EmbeddedSourceMaps != null && func.EmbeddedSourceMaps.TryGetValue(blockPath, out var map))
+            return map;
+        return null;
+    }
+
+    private bool PauseAt(string reason, string file, int line, int column, uint pc, CompiledFunction func)
     {
         _resumeEvent.Reset();
         LastPausedLine = line;
-        LastPausedFile = file;
+        LastPausedFile = file ?? "";
         LastPausedPc = pc;
         OnPause?.Invoke(this, new DebugPauseEventArgs
         {
@@ -428,6 +509,37 @@ public class InterpreterDebugState
         });
         _resumeEvent.Wait();
         return true;
+    }
+
+    /// <summary>
+    /// Called from the interpreter when an exception qualifies for a configured
+    /// exception breakpoint. Blocks until the client resumes (or aborts).
+    /// </summary>
+    public void PauseForException(
+        string message, string? exceptionType, string breakMode,
+        CompiledFunction? func, uint pc, string file, int line, int column)
+    {
+        if (_abortRequested) return;
+        _lastExceptionFunc = func;
+        _lastExceptionPc = pc;
+        _lastExceptionPaused = true;
+        ClearStep();
+        _resumeEvent.Reset();
+        LastPausedLine = line;
+        LastPausedFile = file ?? "";
+        LastPausedPc = pc;
+        OnPause?.Invoke(this, new DebugPauseEventArgs
+        {
+            Reason = "exception",
+            File = file ?? "",
+            Line = line,
+            Column = column,
+            Pc = pc,
+            ExceptionMessage = message,
+            ExceptionType = exceptionType ?? "Exception",
+            ExceptionBreakMode = breakMode,
+        });
+        _resumeEvent.Wait();
     }
 
     /// <summary>Called by the DAP server to resume execution after a pause.</summary>
@@ -446,9 +558,12 @@ public class InterpreterDebugState
 
     /// <summary>Largest source-map entry with Offset &lt;= pc; marks statement entry when Offset == pc.</summary>
     public static SourceMapEntry? ResolveLocation(CompiledFunction func, uint pc, out bool isEntry)
+        => ResolveLocation(func.SourceMap, pc, out isEntry);
+
+    /// <summary>Largest entry in an explicit source map with offset &lt;= pc.</summary>
+    public static SourceMapEntry? ResolveLocation(List<SourceMapEntry>? map, uint pc, out bool isEntry)
     {
         isEntry = false;
-        var map = func.SourceMap;
         if (map == null || map.Count == 0) return null;
         // Maps are appended in increasing offset order: binary search for the
         // last entry whose offset is <= pc.
@@ -472,9 +587,13 @@ public class InterpreterDebugState
         return best;
     }
 
-    private static void ResolveLocation(CompiledFunction func, uint pc, out int line, out int column, out string file, out bool isEntry)
+    /// <summary>Resolve a pc in a function's main code or one of its embedded blocks.</summary>
+    public static SourceMapEntry? ResolveLocation(CompiledFunction func, string blockPath, uint pc, out bool isEntry)
+        => ResolveLocation(GetSourceMap(func, blockPath), pc, out isEntry);
+
+    private static void ResolveLocation(CompiledFunction func, string blockPath, uint pc, out int line, out int column, out string file, out bool isEntry)
     {
-        var entry = ResolveLocation(func, pc, out isEntry);
+        var entry = ResolveLocation(func, blockPath, pc, out isEntry);
         line = entry?.Line ?? 0;
         column = entry?.Column ?? 0;
         file = entry?.File ?? "";
@@ -495,15 +614,12 @@ public class InterpreterDebugState
             int line = 0;
             int column = 0;
 
-            if (f.Func.SourceMap != null && f.Func.SourceMap.Count > 0)
+            var entry = ResolveLocation(f.Func, f.BlockPath ?? "", pc, out _);
+            if (entry != null)
             {
-                var entry = ResolveLocation(f.Func, pc, out _);
-                if (entry != null)
-                {
-                    line = entry.Line;
-                    column = entry.Column;
-                    file = entry.File ?? "";
-                }
+                line = entry.Line;
+                column = entry.Column;
+                file = entry.File ?? "";
             }
 
             result.Add(new DebugFrame

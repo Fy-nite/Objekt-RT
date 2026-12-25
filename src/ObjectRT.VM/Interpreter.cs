@@ -13,6 +13,14 @@ public class Frame
     public uint RetPc;
     public uint RetFunc;
 
+    /// <summary>Active embedded try/catch/finally code array, or null when
+    /// executing the function's main code. Preserved across calls/returns so
+    /// returning into a call made inside a try body resumes the embedded block.</summary>
+    public byte[]? ActiveCode;
+
+    /// <summary>Deterministic path of the active embedded block ("" = main code).</summary>
+    public string BlockPath = "";
+
     /// <summary>
     /// When true, Locals was rented from ArrayPool and must be returned on Ret.
     /// False for frames that use the shared _localsScratch buffer.
@@ -31,6 +39,10 @@ internal sealed class ExceptionFrame
     public ushort[] CatchTypeIndices = [];
     /// <summary>Finally block bytecode, null if none.</summary>
     public byte[]? FinallyBody;
+    /// <summary>Block path to restore when returning to code outside this handler.</summary>
+    public string OuterBlockPath = "";
+    /// <summary>Base path ("parent/tryPc") used to derive this handler's block paths.</summary>
+    public string TryPathBase = "";
     /// <summary>Which block of this handler is currently executing.</summary>
     public HandlerPhase Phase = HandlerPhase.TryBody;
     /// <summary>After the finally runs, the pending exception must propagate outward.</summary>
@@ -195,7 +207,7 @@ public sealed class Interpreter : ExecutorBase
         {
             var frame = _frames[^1];
             _currentFuncName = frame.Func.DebugName;
-            var code = frame.Func.Code;
+            var code = frame.ActiveCode ?? frame.Func.Code;
             int codeSize = code.Length;
             uint pc = frame.Pc;
 
@@ -213,8 +225,7 @@ public sealed class Interpreter : ExecutorBase
                 // ── Debug hook: check breakpoints, stepping, pause ──
                 if (DebugState != null)
                 {
-                    bool hasSourceMap = ReferenceEquals(code, frame.Func.Code);
-                    DebugState.CheckPause(frame.Func, pc, _frames.Count, Mod, hasSourceMap);
+                    DebugState.CheckPause(frame.Func, pc, _frames.Count, Mod, frame.BlockPath);
                     if (DebugState.AbortRequested)
                         return Err(VmErrorKind.RuntimeError, "debug session terminated");
                 }
@@ -755,10 +766,14 @@ public sealed class Interpreter : ExecutorBase
                             if (fl > 0) { Array.Copy(code, pc, finallyBody, 0, (int)fl); pc += fl; }
                         }
 
+                        string parentBlockPath = frame.BlockPath ?? "";
+                        string tryPathBase = $"{parentBlockPath}/{_currentPc}";
                         var ef = new ExceptionFrame
                         {
                             OuterCode = code,
                             OuterPc = pc,
+                            OuterBlockPath = parentBlockPath,
+                            TryPathBase = tryPathBase,
                             StackBase = (int)_stack.Count,
                             CatchBodies = catchBodies,
                             CatchTypeIndices = catchTypeIndices,
@@ -771,21 +786,38 @@ public sealed class Interpreter : ExecutorBase
                             code = tryBlock;
                             codeSize = (int)tl;
                             pc = 0;
+                            frame.ActiveCode = tryBlock;
+                            frame.BlockPath = tryPathBase + "/0";
                         }
                         break;
                     }
                     case Opcode.Throw:
                     {
                         var exVal = Pop();
+                        var ds = DebugState;
+                        string exText = FormatExceptionValue(exVal);
+                        string exType = ExceptionTypeName(exVal);
+                        if (ds != null && ds.BreakOnAllExceptions && !ds.AbortRequested)
+                        {
+                            PauseForCurrentException(ds, $"Exception: {exText}", exType, "always", frame);
+                            if (ds.AbortRequested)
+                                return Err(VmErrorKind.RuntimeError, "debug session terminated");
+                        }
                         if (_exceptionHandlers.Count > 0)
                         {
                             var handled = TryDispatchThrow(exVal, ref frame, ref code, ref codeSize, ref pc);
                             if (handled != null)
+                            {
+                                if (ds != null && ds.BreakOnUncaughtExceptions && !ds.BreakOnAllExceptions && !ds.AbortRequested)
+                                    PauseForCurrentException(ds, $"Unhandled exception: {exText}", exType, "unhandled", frame);
                                 return Err(handled.Value.Kind, handled.Value.Message);
+                            }
                             break; // continue the dispatch loop in the catch/finally body
                         }
+                        if (ds != null && ds.BreakOnUncaughtExceptions && !ds.BreakOnAllExceptions && !ds.AbortRequested)
+                            PauseForCurrentException(ds, $"Unhandled exception: {exText}", exType, "unhandled", frame);
                         return Err(VmErrorKind.RuntimeError,
-                            $"Unhandled exception: {FormatValue(exVal)}");
+                            $"Unhandled exception: {exText}");
                     }
                     case Opcode.Break: case Opcode.Continue: break;
                     default: break;
@@ -813,6 +845,8 @@ public sealed class Interpreter : ExecutorBase
                                 codeSize = code.Length;
                                 pc = 0;
                                 frame.Pc = 0;
+                                frame.ActiveCode = code;
+                                frame.BlockPath = ef.TryPathBase + "/" + (ef.CatchBodies.Length + 1);
                                 goto blockEntry;
                             }
                             // No finally — finish this handler, resume outer.
@@ -821,6 +855,8 @@ public sealed class Interpreter : ExecutorBase
                             codeSize = code.Length;
                             pc = ef.OuterPc;
                             frame.Pc = pc;
+                            frame.ActiveCode = ReferenceEquals(code, frame.Func.Code) ? null : code;
+                            frame.BlockPath = ef.OuterBlockPath;
                             goto blockEntry;
 
                         case HandlerPhase.FinallyBody:
@@ -838,6 +874,8 @@ public sealed class Interpreter : ExecutorBase
                             codeSize = code.Length;
                             pc = ef.OuterPc;
                             frame.Pc = pc;
+                            frame.ActiveCode = ReferenceEquals(code, frame.Func.Code) ? null : code;
+                            frame.BlockPath = ef.OuterBlockPath;
                             goto blockEntry;
                     }
                 }
@@ -878,6 +916,8 @@ public sealed class Interpreter : ExecutorBase
                     codeSize = code.Length;
                     pc = 0;
                     frame.Pc = 0;
+                    frame.ActiveCode = code;
+                    frame.BlockPath = ef.TryPathBase + "/" + (ef.CatchBodies.Length + 1);
                     _exceptionHandlers.Push(ef);
                     return null;
                 }
@@ -909,6 +949,8 @@ public sealed class Interpreter : ExecutorBase
                     codeSize = code.Length;
                     pc = 0;
                     frame.Pc = 0;
+                    frame.ActiveCode = code;
+                    frame.BlockPath = ef.TryPathBase + "/" + (ci + 1);
                     _exceptionHandlers.Push(ef);
                     return null;
                 }
@@ -924,6 +966,8 @@ public sealed class Interpreter : ExecutorBase
                 codeSize = code.Length;
                 pc = 0;
                 frame.Pc = 0;
+                frame.ActiveCode = code;
+                frame.BlockPath = ef.TryPathBase + "/" + (ef.CatchBodies.Length + 1);
                 _exceptionHandlers.Push(ef);
                 return null;
             }
@@ -947,6 +991,50 @@ public sealed class Interpreter : ExecutorBase
         ValueTag.Obj => $"object@{v.AsObj()}",
         _ => "<unknown>"
     };
+
+    /// <summary>Formats a thrown value with strings resolved through the string table.</summary>
+    private string FormatExceptionValue(Value v)
+        => v.Tag == ValueTag.Str
+            ? $"\"{State.GetStringValue(v.AsStr()) ?? v.AsStr().ToString()}\""
+            : FormatValue(v);
+
+    /// <summary>Human type name of a thrown value (wire type for heap objects).</summary>
+    private string ExceptionTypeName(Value v)
+    {
+        switch (v.Tag)
+        {
+            case ValueTag.Nil: return "nil";
+            case ValueTag.I4: return "int";
+            case ValueTag.I8: return "long";
+            case ValueTag.R4: return "float";
+            case ValueTag.R8: return "double";
+            case ValueTag.Str: return "string";
+            case ValueTag.Obj:
+                uint h = v.AsObj();
+                if (!ExecutorState.IsExternal(h)
+                    && State.TryGetObjectType(h, out int ti)
+                    && ti >= 0 && ti < Mod.Types.Count)
+                    return Mod.Types[ti].DebugName;
+                object? ext = ExecutorState.IsExternal(h) ? State.GetExternal(h) : null;
+                return ext?.GetType().Name ?? "object";
+            default: return "Exception";
+        }
+    }
+
+    private void PauseForCurrentException(
+        InterpreterDebugState ds, string message, string type, string breakMode, Frame frame)
+    {
+        string file = "";
+        int line = 0, col = 0;
+        var entry = InterpreterDebugState.ResolveLocation(frame.Func, frame.BlockPath ?? "", _currentPc, out _);
+        if (entry != null)
+        {
+            file = entry.File ?? "";
+            line = entry.Line;
+            col = entry.Column;
+        }
+        ds.PauseForException(message, type, breakMode, frame.Func, _currentPc, file, line, col);
+    }
 
     // ── Delegate dispatch (shared by the interpreter case and threads) ──
 
@@ -1219,7 +1307,34 @@ public sealed class Interpreter : ExecutorBase
     internal static float ReadF32(byte[] code, ref uint pc) => BitConverter.Int32BitsToSingle(ReadI32(code, ref pc));
     internal static double ReadF64(byte[] code, ref uint pc) => BitConverter.Int64BitsToDouble(ReadI64(code, ref pc));
 
-    private VmError Err(VmErrorKind kind, string msg) => BuildError(kind, msg);
+    private VmError Err(VmErrorKind kind, string msg)
+    {
+        var ds = DebugState;
+        if (ds != null
+            && !ds.AbortRequested
+            && msg != "debug session terminated"
+            && (ds.BreakOnUncaughtExceptions || ds.BreakOnAllExceptions)
+            && !ds.WasJustPausedAtException(_frames.Count > 0 ? _frames[^1].Func : null, _currentPc))
+        {
+            var frame = _frames.Count > 0 ? _frames[^1] : null;
+            var func = frame?.Func;
+            string file = "";
+            int line = 0, col = 0;
+            if (frame != null)
+            {
+                var entry = InterpreterDebugState.ResolveLocation(frame.Func, frame.BlockPath ?? "", _currentPc, out _);
+                if (entry != null)
+                {
+                    file = entry.File ?? "";
+                    line = entry.Line;
+                    col = entry.Column;
+                }
+            }
+            string breakMode = ds.BreakOnAllExceptions ? "always" : "unhandled";
+            ds.PauseForException(msg, kind.ToString(), breakMode, func, _currentPc, file, line, col);
+        }
+        return BuildError(kind, msg);
+    }
 
     /// <summary>
     /// Builds a rich <see cref="VmError"/> from the current execution state:
@@ -1242,7 +1357,11 @@ public sealed class Interpreter : ExecutorBase
                 err.Pc = _currentPc;
             }
 
-            var map = frame.Func.SourceMap;
+            var map = !string.IsNullOrEmpty(frame.BlockPath)
+                && frame.Func.EmbeddedSourceMaps != null
+                && frame.Func.EmbeddedSourceMaps.TryGetValue(frame.BlockPath, out var blockMap)
+                    ? blockMap
+                    : frame.Func.SourceMap;
             if (map != null && map.Count > 0)
             {
                 // Largest entry with Offset <= _currentPc.

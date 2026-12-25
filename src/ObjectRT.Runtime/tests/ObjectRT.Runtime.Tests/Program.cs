@@ -335,6 +335,48 @@ if (!vmCompiled.IsError)
     dbg.ConfigureStepIn();
     Check(dbg.ShouldStepPause(1, isEntry: true, hasSourceMap: true), "step-in pauses at statement entry");
     Check(!dbg.ShouldStepPause(1, isEntry: false, hasSourceMap: true), "step-in skips mid-statement instructions");
+
+    // Embedded try/catch/finally blocks carry their own block-path source maps
+    // so breakpoints inside them resolve instead of snapping past the block.
+    const string DebugTryOil = """
+module DebugTry version 1.0.0
+
+class Program {
+    static method Main() -> int32 {
+        try {
+            // #line 20:9 file "C:\src\t.ct" "inside try"
+            ldc.i4 1
+            pop
+        } catch {
+            // #line 22:9 file "C:\src\t.ct" "inside catch"
+            ldc.i4 2
+            pop
+        }
+        // #line 24:5 file "C:\src\t.ct" "after"
+        ldc.i4 0
+        ret
+    }
+}
+""";
+    var tryMod = OilFileReader.ParseString(DebugTryOil);
+    var tryCompiled = VmCompiler.Compile(tryMod);
+    Check(!tryCompiled.IsError, "debug try/catch module compiles", tryCompiled.IsError ? tryCompiled.Error?.Message : null);
+    if (!tryCompiled.IsError)
+    {
+        var tryVm = tryCompiled.Value;
+        var tryMain = tryVm.Functions.First(f => f.DebugName.EndsWith("Main"));
+        Check(tryMain.EmbeddedSourceMaps is { Count: >= 2 }
+              && tryMain.EmbeddedSourceMaps.ContainsKey("/0/0")
+              && tryMain.EmbeddedSourceMaps.ContainsKey("/0/1"),
+            "embedded try/catch source maps keyed by block path");
+        var tryDbg = new InterpreterDebugState();
+        var bpTry = new Breakpoint { File = @"C:\src\t.ct", Line = 20 };
+        var bpCatch = new Breakpoint { File = @"C:\src\t.ct", Line = 22 };
+        tryDbg.SetBreakpoints(@"C:\src\t.ct", new List<Breakpoint> { bpTry, bpCatch });
+        tryDbg.ResolveBreakpoints(tryVm);
+        Check(bpTry.Verified && bpTry.BlockPath == "/0/0", "breakpoint inside try body resolves to its block");
+        Check(bpCatch.Verified && bpCatch.BlockPath == "/0/1", "breakpoint inside catch resolves to its block");
+    }
 }
 
 // ── Summary ────────────────────────────────────────────────────────────────

@@ -336,17 +336,17 @@ public sealed class Runtime : IHostedRuntime
         // raw heap handle of a Contract delegate. Each element flows through
         // InvokeDelegate, which runs on a fresh interpreter sharing this
         // runtime's module state.
-        RegisterNative("List.Map",
+        RegisterNative("List_n.Map",
             (Func<object?, object?, object?>)((list, fn) => ListMap(list, fn)));
-        RegisterNative("List.Map(2)",
+        RegisterNative("List_n.Map(2)",
             (Func<object?, object?, object?>)((list, fn) => ListMap(list, fn)));
-        RegisterNative("List.Filter",
+        RegisterNative("List_n.Filter",
             (Func<object?, object?, object?>)((list, fn) => ListFilter(list, fn)));
-        RegisterNative("List.Filter(2)",
+        RegisterNative("List_n.Filter(2)",
             (Func<object?, object?, object?>)((list, fn) => ListFilter(list, fn)));
-        RegisterNative("List.Reduce",
+        RegisterNative("List_n.Reduce",
             (Func<object?, object?, object?, object?>)((list, fn, seed) => ListReduce(list, fn, seed)));
-        RegisterNative("List.Reduce(3)",
+        RegisterNative("List_n.Reduce(3)",
             (Func<object?, object?, object?, object?>)((list, fn, seed) => ListReduce(list, fn, seed)));
 
         // ── DirectNativeCall table (zero-allocation fast path) ────
@@ -445,10 +445,10 @@ public sealed class Runtime : IHostedRuntime
         };
         _directNativeMethods["Thread.IsAlive(1)"] = _directNativeMethods["Thread.IsAlive"];
 
-        _directNativeMethods["List.Map"] = (x, s, sp) =>
+        _directNativeMethods["List_n.Map"] = (x, s, sp) =>
         {
             var list = x.State.GetExternal(s[sp].AsObj()) as global::System.Collections.Generic.List<object>
-                ?? throw new ArgumentException("List.Map/Filter/Reduce expect a List created with List.Create().");
+                ?? throw new ArgumentException("List_n.Map/Filter/Reduce expect a List created with List_n.Create().");
             var fnHandle = s[sp + 1].AsObj();
             var result = new global::System.Collections.Generic.List<object>();
             foreach (var item in list)
@@ -456,12 +456,12 @@ public sealed class Runtime : IHostedRuntime
             s[sp] = Value.FromObj(x.State.InternExternal(result));
             return sp + 1;
         };
-        _directNativeMethods["List.Map(2)"] = _directNativeMethods["List.Map"];
+        _directNativeMethods["List_n.Map(2)"] = _directNativeMethods["List_n.Map"];
 
-        _directNativeMethods["List.Filter"] = (x, s, sp) =>
+        _directNativeMethods["List_n.Filter"] = (x, s, sp) =>
         {
             var list = x.State.GetExternal(s[sp].AsObj()) as global::System.Collections.Generic.List<object>
-                ?? throw new ArgumentException("List.Map/Filter/Reduce expect a List created with List.Create().");
+                ?? throw new ArgumentException("List_n.Map/Filter/Reduce expect a List created with List_n.Create().");
             var fnHandle = s[sp + 1].AsObj();
             var result = new global::System.Collections.Generic.List<object>();
             foreach (var item in list)
@@ -472,12 +472,12 @@ public sealed class Runtime : IHostedRuntime
             s[sp] = Value.FromObj(x.State.InternExternal(result));
             return sp + 1;
         };
-        _directNativeMethods["List.Filter(2)"] = _directNativeMethods["List.Filter"];
+        _directNativeMethods["List_n.Filter(2)"] = _directNativeMethods["List_n.Filter"];
 
-        _directNativeMethods["List.Reduce"] = (x, s, sp) =>
+        _directNativeMethods["List_n.Reduce"] = (x, s, sp) =>
         {
             var list = x.State.GetExternal(s[sp].AsObj()) as global::System.Collections.Generic.List<object>
-                ?? throw new ArgumentException("List.Map/Filter/Reduce expect a List created with List.Create().");
+                ?? throw new ArgumentException("List_n.Map/Filter/Reduce expect a List created with List_n.Create().");
             var fnHandle = s[sp + 1].AsObj();
             object? acc = s[sp + 2];
             foreach (var item in list)
@@ -485,20 +485,20 @@ public sealed class Runtime : IHostedRuntime
             s[sp] = acc is Value v ? v : x.MarshalValue(acc);
             return sp + 1;
         };
-        _directNativeMethods["List.Reduce(3)"] = _directNativeMethods["List.Reduce"];
+        _directNativeMethods["List_n.Reduce(3)"] = _directNativeMethods["List_n.Reduce"];
     }
 
     private static global::System.Collections.Generic.List<object> RequireList(object? list)
         => list as global::System.Collections.Generic.List<object>
-           ?? throw new ArgumentException("List.Map/Filter/Reduce expect a List created with List.Create().");
+           ?? throw new ArgumentException("List_n.Map/Filter/Reduce expect a List created with List_n.Create().");
 
     private static global::System.Collections.Generic.List<object> RequireList(uint handle, ExecutorState state)
         => state.GetExternal(handle) as global::System.Collections.Generic.List<object>
-           ?? throw new ArgumentException("List.Map/Filter/Reduce expect a List created with List.Create().");
+           ?? throw new ArgumentException("List_n.Map/Filter/Reduce expect a List created with List_n.Create().");
 
     private static uint RequireDelegate(object? fn)
         => fn is uint h ? h
-           : throw new ArgumentException("List.Map/Filter/Reduce expect a function value (fun ...).");
+           : throw new ArgumentException("List_n.Map/Filter/Reduce expect a function value (fun ...).");
 
     private object? ListMap(object? list, object? fn)
     {

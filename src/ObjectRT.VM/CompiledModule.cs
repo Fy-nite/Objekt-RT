@@ -38,6 +38,10 @@ public class CompiledFunction
     /// <summary>Bytecode offset → original-source mapping (from `// #line` comments).</summary>
     public List<SourceMapEntry> SourceMap { get; set; } = new();
 
+    /// <summary>Embedded try/catch/finally block offset → source maps, keyed
+    /// by deterministic block path ("/tryPc/slot", nested as "parent/.../").</summary>
+    public Dictionary<string, List<SourceMapEntry>>? EmbeddedSourceMaps { get; set; }
+
     /// <summary>Index within the module's function table for fast dispatch.</summary>
     public uint SelfIndex { get; set; }
 

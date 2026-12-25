@@ -582,6 +582,8 @@ public class ModuleCompiler
                 cm.Locals.Add(new LocalRecord(l.NameIndex, src.StringPool.Add(Substitute(src.Resolve(l.TypeIndex)))));
             cm.Attributes.AddRange(m.Attributes);
             cm.LineMappings.AddRange(m.LineMappings);
+            foreach (var (blockPath, entries) in m.EmbeddedLineMappings)
+                cm.EmbeddedLineMappings[blockPath] = new List<SourceMapEntry>(entries);
 
             // Instructions: substitute type-bearing operand strings (field refs,
             // call refs, newobj/castclass/isinst type refs). Literal strings
@@ -764,6 +766,8 @@ public class ModuleCompiler
             MaxStack = 0,
         };
         func.SourceMap = method.LineMappings;
+        if (method.EmbeddedLineMappings.Count > 0)
+            func.EmbeddedSourceMaps = method.EmbeddedLineMappings;
 
         // Interop metadata: wire type names for the params and the return
         // (SignatureIndex holds the return type name), so the interpreter can
